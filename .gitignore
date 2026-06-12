@@ -16,6 +16,8 @@ tests/
 
 config/*
 !config/test_jobman.yaml
+!config/pass64_v5p64_jobman.yaml
+!config/pass64_v5p64_tasks.yaml
 
 assets/*
 !assets/maxtext-requirements.txt
@@ -24,4 +26,3 @@ assets/*
 
 *.sh
 /*.py
-
