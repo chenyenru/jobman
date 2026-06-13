@@ -311,6 +311,29 @@ class TPU:
         except Exception as e:
             print(f"Unexpected error: {e}")
             return []
+
+    def get_identity(self):
+        """Get stable identity fields for the current TPU VM instance."""
+        try:
+            result = self._run_command([
+                "gcloud", "alpha", "compute", "tpus", "tpu-vm", "describe",
+                self.name, "--zone", self.zone, "--format=json"
+            ])
+            data = json.loads(result.stdout)
+            return {
+                "name": self.name,
+                "zone": self.zone,
+                "id": data.get("id"),
+                "create_time": data.get("createTime"),
+            }
+        except Exception as e:
+            self.logger.warning(f"Could not read TPU identity for prefix marker: {e}")
+            return {
+                "name": self.name,
+                "zone": self.zone,
+                "id": None,
+                "create_time": None,
+            }
     
     def delete(self):
         """Delete TPU VM and queued resources."""

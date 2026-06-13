@@ -134,7 +134,11 @@ class Job:
                 return False
 
             self.cfg.tpu.ips = self.tpu.get_ips()
-            OmegaConf.save(self.cfg, Path(self.dir) / "config.yaml")
+
+        identity = self.tpu.get_identity()
+        self.cfg.tpu.instance_id = identity.get("id")
+        self.cfg.tpu.instance_create_time = identity.get("create_time")
+        OmegaConf.save(self.cfg, Path(self.dir) / "config.yaml")
 
         self.write_status(self.STATUS_RUNNING)
         return True

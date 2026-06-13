@@ -6,6 +6,7 @@ instead of running a fixed script.
 
 import os
 import fcntl
+import json
 import time
 from pathlib import Path
 from datetime import datetime
@@ -402,6 +403,43 @@ class QueueRunner(MultiWorkerRunner):
         # Queue logger will be set by job.py after execute_queue creates it
         self.queue_logger = None
 
+    def _current_tpu_identity(self):
+        """Return the TPU identity this prefix marker should be tied to."""
+        return {
+            'name': getattr(self.cfg.tpu, 'name', None),
+            'zone': getattr(self.cfg.tpu, 'zone', None),
+            'instance_id': getattr(self.cfg.tpu, 'instance_id', None),
+            'instance_create_time': getattr(self.cfg.tpu, 'instance_create_time', None),
+        }
+
+    def _prefix_marker_matches_current_tpu(self):
+        """Check whether the prefix marker belongs to the current TPU instance."""
+        if not self._prefix_done_marker.exists():
+            return False
+
+        try:
+            marker = json.loads(self._prefix_done_marker.read_text())
+        except Exception:
+            self.logger.info("[Prefix] Existing marker is legacy/stale; will rerun prefix")
+            return False
+
+        marker_identity = marker.get('tpu_identity')
+        current_identity = self._current_tpu_identity()
+        has_instance_identity = bool(
+            current_identity.get('instance_id') or current_identity.get('instance_create_time')
+        )
+        if not has_instance_identity:
+            self.logger.info("[Prefix] Current TPU identity is unknown; will rerun prefix")
+            return False
+
+        if marker_identity != current_identity:
+            self.logger.info("[Prefix] TPU instance changed since prefix marker; will rerun prefix")
+            self.logger.info(f"[Prefix] Marker TPU identity: {marker_identity}")
+            self.logger.info(f"[Prefix] Current TPU identity: {current_identity}")
+            return False
+
+        return True
+
     def _qlog(self, msg):
         """Log to queue.log if available."""
         if self.queue_logger:
@@ -474,8 +512,10 @@ class QueueRunner(MultiWorkerRunner):
         Raises RuntimeError if a required prefix fails.
         """
         if self.prefix_done and not force:
-            self.logger.info("[Prefix] Already executed, skipping (use --force to re-run)")
-            return True
+            if self._prefix_marker_matches_current_tpu():
+                self.logger.info("[Prefix] Already executed for current TPU instance, skipping (use --force to re-run)")
+                return True
+            self.prefix_done = False
 
         if not self.prefix_list:
             self.logger.info("[Prefix] No prefix configured, skipping")
@@ -578,7 +618,11 @@ exit 0  # Always succeed - prefix errors are non-fatal
 
         self.prefix_done = True
         # Write marker file so prefix is skipped on reboot
-        self._prefix_done_marker.write_text(datetime.now().isoformat())
+        marker = {
+            'completed_at': datetime.now().isoformat(),
+            'tpu_identity': self._current_tpu_identity(),
+        }
+        self._prefix_done_marker.write_text(json.dumps(marker, indent=2, sort_keys=True))
         if all_success:
             self.logger.info("[Prefix] All prefix scripts completed successfully")
         else:

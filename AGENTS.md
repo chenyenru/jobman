@@ -167,6 +167,29 @@ not `--done <task_id>`.
   Jobman must not resolve prefix scripts as OmegaConf interpolations. Keep
   `resolve=False` for prefix conversion in `jobman/job.py`, and avoid resolving
   the whole config in `jobman/jobman.py`.
+- Queue task `run:` blocks may intentionally contain shell variables like
+  `$run_name`, `$NUM_HOSTS`, `$TP`, `$CHIPS_PER_PROCESS_BOUNDS`, and model env
+  vars such as `$QWEN_INSTRUCT_MODEL`. Preserve these as shell variables when
+  editing YAML. In June 2026, an edit to
+  `config/pass64_v5p64_tasks.yaml` accidentally expanded those values at edit
+  time while removing OmegaConf-style `${...}` interpolation. The broken tasks
+  launched with empty values:
+
+  ```bash
+  RUN_NAME=""
+  MODEL_PATH=""
+  NUM_HOSTS=""
+  TP=""
+  CHIPS_PER_PROCESS_BOUNDS=""
+  LOCAL_OUTPUT="/home/rebecca/lmms_eval/"
+  GCS_OUTPUT="gs://rebecca_central1/lmms_eval/"
+  ```
+
+  That caused all 20 v5p-64 pass@64 tasks to fail quickly. The fix was
+  committed as `b7809e5 Fix pass64 queue runtime variables`, restoring literal
+  shell references such as `RUN_NAME="$run_name"`,
+  `MODEL_PATH="$QWEN_INSTRUCT_MODEL"`, and
+  `LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name"`.
 - `jobman create` auto-suffixes queue workers with `worker_num`. It should
   resolve only `cfg.tpu.name` for the base name.
 - Profiler imports can drag in `googleapiclient` / `oauth2client` / `OpenSSL`
@@ -210,3 +233,32 @@ jobman reboot <JOB_ID> --force
 If a queue worker is not claiming a task, check accelerator and zone matching:
 the worker's `tpu.accelerator` and `tpu.zone` must match the task group and
 task/default zone in the queue config.
+
+For the v5p-64 pass@64 queue specifically, use:
+
+```bash
+jobman queue /home/rebecca/repo/jobman/config/pass64_v5p64_tasks.yaml
+jobman queue /home/rebecca/repo/jobman/config/pass64_v5p64_tasks.yaml --reset-failed
+```
+
+Before resetting failed tasks, stop stale polling sessions that point at
+suspended/dead queued resources. In the June 2026 incident, stale sessions
+`000004` and `000006` immediately consumed retries after a reset, while healthy
+job `000007` on `rebecca-pass64-v5p-64_4` successfully launched the corrected
+run.
+
+`jobman queue` can misreport a running task as pending when `jobman list` thinks
+the worker is stopped/dead. Check the raw state file and task logs:
+
+```bash
+sed -n '1,80p' /home/rebecca/repo/jobman/config/pass64_v5p64_tasks_state.yaml
+tail -n 80 /home/rebecca/repo/jobman/jobs/rebecca/<JOB_ID>/logs/queue.log
+tail -n 80 /home/rebecca/repo/jobman/jobs/tasks/<task_id>/run_<N>_job<JOB_ID>_worker_0.log
+```
+
+Confirm real remote eval work with:
+
+```bash
+gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" --worker=all \
+  --command="bash -lc 'ps -eo pid,ppid,etime,stat,cmd | grep -E \"lmms_eval|accelerate|python\" | grep -v grep'"
+```
