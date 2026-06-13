@@ -242,7 +242,11 @@ class TPU:
     def _request_queued_resources(self, cmd):
         result = self._run_command(cmd, check=False)
         if result.returncode != 0:
-            self.logger.error(f"Failed to submit queued resource: {result.stderr.strip()}")
+            stderr = result.stderr.strip()
+            if "ALREADY_EXISTS" in stderr:
+                self.logger.info("Queued resource already exists. Polling until READY...")
+                return self.wait_tpu_vm_until_ready()
+            self.logger.error(f"Failed to submit queued resource: {stderr}")
             return False
         self.logger.info("Queued resource submitted. Polling until READY...")
         return self.wait_tpu_vm_until_ready()
