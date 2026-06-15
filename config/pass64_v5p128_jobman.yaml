@@ -1,0 +1,65 @@
+job:
+  name: qwen-vero-pass64-${tpu.accelerator}
+  loop: true
+  remote_user: rebecca
+  environment:
+    TPU_NAME: ${tpu.name}
+    ZONE: ${tpu.zone}
+    TPU_SSH_USER: rebecca
+    NUM_HOSTS: ${tpu.num_workers}
+    VENV: /home/rebecca/.venvs/qwen3vl-grpo-vllm
+    VENV_PYTHON: /home/rebecca/.venvs/qwen3vl-grpo-vllm/bin/python
+    MODEL_ROOT: /home/rebecca/bucket/models
+    QWEN_INSTRUCT_MODEL: /home/rebecca/bucket/models/Qwen3-VL-8B-Instruct
+    QWEN_THINKING_MODEL: /home/rebecca/bucket/models/Qwen3-VL-8B-Thinking
+    VERO_8I_MODEL: /home/rebecca/bucket/models/Vero-Qwen3I-8B
+    VERO_8T_MODEL: /home/rebecca/bucket/models/Vero-Qwen3T-8B
+    LMMS_EVAL_HF_TOKENIZER: /home/rebecca/bucket/models/Qwen3-VL-8B-Instruct
+    HF_HOME: /home/rebecca/bucket/hf_cache
+    HF_HUB_CACHE: /home/rebecca/bucket/hf_cache/hub
+    HF_DATASETS_CACHE: /home/rebecca/bucket/eval_datasets_cache
+    TP: 4
+    CHIPS_PER_PROCESS_BOUNDS: 2,2,1
+  queue:
+    enabled: true
+    config: /home/rebecca/repo/jobman/config/pass64_v5p64_tasks.yaml
+    prefix:
+    - name: ensure-qwen3vl-eval-venv
+      workers: all
+      required: true
+      run: "set -euo pipefail\n\nVENV=\"/home/rebecca/.venvs/qwen3vl-grpo-vllm\"\nVENV_PYTHON=\"${VENV}/bin/python\"\nREPO_ROOT=\"/home/rebecca/repo\"\nVLM_TPU_REPO=\"${REPO_ROOT}/vlm-tpu\"\nEVAL_REPO=\"${REPO_ROOT}/tpu-vero-eval\"\n\nhave_eval_venv() {\n  [ -x \"${VENV_PYTHON}\" ] && \"${VENV_PYTHON}\" - <<'PY'\nimport importlib\nfor module in (\"jax\", \"vllm\", \"lmms_eval\"):\n    importlib.import_module(module)\nprint(\"[ensure-venv] imports ok\")\nPY\n}\n\nif have_eval_venv; then\n  echo \"[ensure-venv] ${VENV} already works on $(hostname)\"\nelse\n  echo \"[ensure-venv] bootstrapping ${VENV} on $(hostname)\"\nexport PATH=\"/home/rebecca/.local/bin:${PATH}\"\n\nif ! command -v uv >/dev/null 2>&1; then\n  echo \"[ensure-venv] installing uv\"\n  curl -LsSf https://astral.sh/uv/install.sh | sh\n  export PATH=\"/home/rebecca/.local/bin:${PATH}\"\nfi\n\nmkdir -p \"${REPO_ROOT}\"\n\nmkdir -p \"/home/rebecca/.ssh\"\nchmod 700 \"/home/rebecca/.ssh\"\nif [ -f \"/home/rebecca/.ssh/jobman_github\" ]; then\n  chmod 600 \"/home/rebecca/.ssh/jobman_github\"\nfi\nif ! ssh-keygen -F github.com >/dev/null 2>&1; then\n  echo \"[ensure-venv] adding github.com to known_hosts\"\n  ssh-keyscan github.com >> \"/home/rebecca/.ssh/known_hosts\"\n  chmod 644 \"/home/rebecca/.ssh/known_hosts\"\nfi\n\ngit ls-remote git@github.com:chenyenru/tpu-vero-eval.git HEAD >/tmp/jobman_github_ssh_check.log 2>&1 || {\n  cat /tmp/jobman_github_ssh_check.log\n  echo \"[ensure-venv] ERROR: GitHub SSH repo access check failed on $(hostname).\"\n  exit 1\n}\n\nif [ ! -d \"${VLM_TPU_REPO}/.git\" ]; then\n  echo \"[ensure-venv] cloning vlm-tpu helper repo\"\n  git clone git@github.com:chenyenru/tpu-vlm.git \"${VLM_TPU_REPO}\"\nfi\n\nif [ ! -d \"${EVAL_REPO}/.git\" ]; then\n  echo \"[ensure-venv] cloning tpu-vero-eval repo\"\n  git clone git@github.com:chenyenru/tpu-vero-eval.git \"${EVAL_REPO}\"\nfi\n\nTPU_VLM_ON_WORKER=1 \\\n  REPO_ROOT=\"${REPO_ROOT}\" \\\n  VENV=\"${VENV}\" \\\n  VLLM_REPO_URL=\"git@github.com:chenyenru/vllm.git\" \\\n  VLLM_REF=\"tpu-local-requirements\" \\\n  TPUINF_REPO_URL=\"git@github.com:CLRT19/tpu-inference.git\" \\\n  TPUINF_REF=\"qwen3-inference\" \\\n  TUNIX_REPO_URL=\"git@github.com:CLRT19/tunix.git\" \\\n  TUNIX_REF=\"phase5-vllm-rollout\" \\\n  bash \"${VLM_TPU_REPO}/scripts/setup_env.sh\"\n\nCONSTRAINTS=\"$(mktemp /tmp/qwen3vl-eval-constraints.XXXXXX.txt)\"\ntrap 'rm -f \"${CONSTRAINTS}\"' EXIT\ncat >\"${CONSTRAINTS}\" <<'EOF'\njax==0.9.2\njaxlib==0.9.2\nlibtpu==0.0.39\nflax==0.12.4\ntorch==2.10.0\ntorchvision==0.25.0\ntransformers==4.57.6\ntokenizers==0.22.2\nnumpy==2.3.5\npillow==12.2.0\nEOF\n\nuv pip install --python \"${VENV_PYTHON}\" --no-deps -e \"${EVAL_REPO}\"\nuv pip install --python \"${VENV_PYTHON}\" -c \"${CONSTRAINTS}\" \\\n  --index-strategy unsafe-best-match \\\n  --extra-index-url https://download.pytorch.org/whl/cpu \\\n  accelerate \\\n  datasets==4.8.5 \\\n  evaluate \\\n  tenacity \\\n  decord \\\n  matplotlib \\\n  qwen-vl-utils==0.0.14 \\\n  math-verify==0.9.0 \\\n  mathruler \\\n  jsonlines \\\n  sqlitedict \\\n  pytablewriter \\\n  nltk \\\n  sacrebleu\n\n\"${VENV_PYTHON}\" - <<'PY'\nimport importlib\nfor module in (\"jax\", \"vllm\", \"lmms_eval\"):\n    importlib.import_module(module)\nprint(\"[ensure-venv] imports ok after bootstrap\")\nPY\nfi\n"
+    - name: stage-models-local-ssd
+      workers: all
+      required: true
+      run: "set -euo pipefail\n\nSTAGE_ROOT=\"/mnt/disks/localssd/models\"\nGCS_MODEL_ROOT=\"gs://rebecca_central1/models\"\n\nif [ ! -d \"/mnt/disks/localssd\" ]; then\n  echo \"[stage-models] /mnt/disks/localssd does not exist on $(hostname); using bucket model paths\"\nelse\n  mkdir -p \"${STAGE_ROOT}\"\n\nfor model in \\\n  Qwen3-VL-8B-Instruct \\\n  Qwen3-VL-8B-Thinking \\\n  Vero-Qwen3I-8B \\\n  Vero-Qwen3T-8B\ndo\n  dst=\"${STAGE_ROOT}/${model}\"\n  tmp=\"${STAGE_ROOT}/.${model}.tmp\"\n\n  if [ -f \"${dst}/config.json\" ]; then\n    echo \"[stage-models] already staged: ${dst}\"\n    continue\n  fi\n\n  echo \"[stage-models] staging ${model} on $(hostname)\"\n  rm -rf \"${tmp}\"\n  mkdir -p \"${tmp}\"\n  gcloud storage cp -r \"${GCS_MODEL_ROOT}/${model}/*\" \"${tmp}/\"\n  test -f \"${tmp}/config.json\"\n  rm -rf \"${dst}\"\n  mv \"${tmp}\" \"${dst}\"\n  echo \"[stage-models] staged ${model}: $(find \"${dst}\" -maxdepth 1 -type f | wc -l) files\"\ndone\nfi\n"
+tpu:
+  allocation_mode: queued-resources
+  accelerator: v5p-128
+  name: rebecca-pass64-${tpu.accelerator}
+  zone: us-central1-a
+  version: v2-alpha-tpuv5
+  pricing: spot
+  startup_script: null
+  tags:
+  - jobman
+  - qwen-vero-pass64
+  - v5p-128
+  metadata:
+    owner: rebecca
+    purpose: qwen vero pass64 eval queue
+gcsfuse:
+  bucket_name: rebecca_central1
+  mount_path: /home/rebecca/bucket
+ssh:
+  private_key: ~/.ssh/google_compute_engine
+  identities:
+  - private_key: ~/.ssh/google_compute_engine
+    public_key: ~/.ssh/google_compute_engine.pub
+    config_entry: "Host 10.* 34.* 35.*\n  IdentityFile ~/.ssh/google_compute_engine\n  IdentitiesOnly yes\n"
+  - private_key: ~/.ssh/jobman_github
+    public_key: ~/.ssh/jobman_github.pub
+    config_entry: "Host github.com\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/jobman_github\n  IdentitiesOnly yes\n"
+command:
+  cmd: 'echo "queue mode enabled; fixed command is unused"'
+  workers:
+  - 0
