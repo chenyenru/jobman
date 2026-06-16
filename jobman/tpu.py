@@ -64,6 +64,12 @@ class TPU:
                     state = segment.split("=", 1)[1].strip()
                     return state if state else "UNKNOWN"
             return result
+        except subprocess.CalledProcessError as e:
+            stderr = (e.stderr or "").strip()
+            if "NOT_FOUND" in stderr or "was not found" in stderr.lower():
+                return "NOT FOUND"
+            self.logger.error(f"Error checking queued TPU status: {stderr or e}")
+            return "UNKNOWN"
         except Exception as e:
             self.logger.error(f"Error checking queued TPU status: {e}")
             return "UNKNOWN"
@@ -160,7 +166,7 @@ class TPU:
         status = self._check_tpu_vm_status()
         if self.mode == "queued-resources" and status in {"NOT FOUND", "UNKNOWN"}:
             queue_status = self._check_queued_resource_status()
-            if queue_status in {"FAILED", "SUSPENDED", "NOT FOUND", "UNKNOWN"}:
+            if queue_status in {"FAILED", "SUSPENDED", "NOT FOUND"}:
                 if queue_status == "FAILED":
                     error_details = self._get_queued_resource_error()
                     self.logger.warning(
@@ -174,6 +180,11 @@ class TPU:
                 # Delete the queued resource and requeue
                 self.delete()
                 return False, queue_status
+            elif queue_status == "UNKNOWN":
+                self.logger.warning(
+                    "Queued resource status is UNKNOWN; preserving it and retrying instead of deleting."
+                )
+                return False, "QUEUEING"
             else:
                 self.logger.info(
                     f"Queued resource status: {queue_status}. TPU VM not ready yet; leaving queued resource."
@@ -243,7 +254,8 @@ class TPU:
         result = self._run_command(cmd, check=False)
         if result.returncode != 0:
             stderr = result.stderr.strip()
-            if "ALREADY_EXISTS" in stderr:
+            queue_status = self._check_queued_resource_status()
+            if "ALREADY_EXISTS" in stderr or queue_status in {"WAITING_FOR_RESOURCES", "PROVISIONING", "ACCEPTED"}:
                 self.logger.info("Queued resource already exists. Polling until READY...")
                 return self.wait_tpu_vm_until_ready()
             self.logger.error(f"Failed to submit queued resource: {stderr}")
@@ -272,7 +284,10 @@ class TPU:
                     error_details = self._get_queued_resource_error()
                     self.logger.error(f"Failure details: {error_details}")
                     return False
-                if queue_status in {"NOT FOUND", "UNKNOWN"}:
+                if queue_status == "UNKNOWN":
+                    self.logger.warning("Queued resource status is UNKNOWN; preserving it and polling again.")
+                    continue
+                if queue_status == "NOT FOUND":
                     self.logger.error(f"Queued Resources failed: {queue_status}")
                     return False
                 if queue_status == "SUSPENDED":

@@ -1,9 +1,7 @@
 # pip install google-cloud-bigquery pandas
 from __future__ import annotations
-from typing import Dict, List, Tuple, Optional
+from typing import List, Tuple, Optional
 from dataclasses import dataclass
-from google.cloud import bigquery
-import pandas as pd
 
 # -------------------------
 # 1) 可编辑的 Category 规则
@@ -63,6 +61,9 @@ def get_daily_billing_by_category(
       - pivot_df: 行=day, 列=category, 值=net_cost
       - df_raw:   每条记录包含 day/service/sku/net_cost/category 等，便于审计
     """
+    from google.cloud import bigquery
+    import pandas as pd
+
     bq_project = billing_project or project_id
     client = bigquery.Client(project=bq_project)
 
@@ -116,34 +117,50 @@ def get_daily_billing_by_category(
 # -------------------------
 # 3) 示例用法
 # -------------------------
-def main():
-    PROJECT_ID  = "potent-electron-466017-q0"
-    BILLING_ACCOUNT_ID = "010E46_53DFEF_91A547"
-    DATASET_ID  = "billing"
-    TABLE_ID    = f"gcp_billing_export_resource_v1_{BILLING_ACCOUNT_ID}"
-    START_ISO   = "2025-08-01T00:00:00Z"
-    END_ISO     = "2025-08-25T00:00:00Z"
-
-    # 只看某个 GCP Project 的花费（可选）
-    ONLY_GCP_PROJECT = None  # 比如 "my-prod-project"
+def main(
+    project_id: str,
+    dataset_id: str,
+    table_id: str = None,
+    billing_account_id: str = None,
+    start_iso: str = None,
+    end_iso: str = None,
+    billing_project: str = None,
+    filter_gcp_project_id: str = None,
+    output_csv: str = None,
+    raw_output_csv: str = None,
+):
+    if not project_id:
+        raise ValueError("--project is required for billing")
+    if not dataset_id:
+        raise ValueError("--dataset is required for billing")
+    if not table_id:
+        if not billing_account_id:
+            raise ValueError("Either --table or --billing-account is required for billing")
+        table_id = f"gcp_billing_export_resource_v1_{billing_account_id.replace('-', '_')}"
+    if not start_iso or not end_iso:
+        raise ValueError("--start and --end are required, e.g. 2026-06-01T00:00:00Z")
 
     pivot_df, df_raw = get_daily_billing_by_category(
-        project_id=PROJECT_ID,
-        dataset_id=DATASET_ID,
-        table_id=TABLE_ID,
-        start_iso=START_ISO,
-        end_iso=END_ISO,
-        billing_project=PROJECT_ID,
-        filter_gcp_project_id=ONLY_GCP_PROJECT,
+        project_id=project_id,
+        dataset_id=dataset_id,
+        table_id=table_id,
+        start_iso=start_iso,
+        end_iso=end_iso,
+        billing_project=billing_project or project_id,
+        filter_gcp_project_id=filter_gcp_project_id,
         category_rules=DEFAULT_CATEGORY_RULES,
     )
 
-    # 打印结果
     print("=== Daily net cost by category ===")
     print(pivot_df.tail(10))
 
-    # 如果你想导出 CSV:
-    # pivot_df.to_csv("daily_billing_by_category.csv", index=True)
-    # df_raw.to_csv("daily_billing_raw_with_category.csv", index=False)
+    if output_csv:
+        pivot_df.to_csv(output_csv, index=True)
+        print(f"\nWrote summary CSV: {output_csv}")
+    if raw_output_csv:
+        df_raw.to_csv(raw_output_csv, index=False)
+        print(f"Wrote raw CSV: {raw_output_csv}")
+
+
 if __name__ == '__main__':
-    pass
+    raise SystemExit("Use `jobman billing ...` so required options are explicit.")

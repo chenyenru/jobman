@@ -241,6 +241,30 @@ jobman queue /home/rebecca/repo/jobman/config/pass64_v5p64_tasks.yaml
 jobman queue /home/rebecca/repo/jobman/config/pass64_v5p64_tasks.yaml --reset-failed
 ```
 
+As of June 16, 2026, `config/pass64_v5p64_tasks.yaml` uses launcher-level spot
+resume rather than hundreds of separate Jobman task ids. The 20 task ids are
+stable and each `run:` block sets `task_id="<id>"`, `run_name="$task_id"`,
+`RESUME_SHARDED=1`, and a task-specific `RESUME_TOTAL_SHARDS`. The launcher in
+`/home/rebecca/repo/tpu-vero-eval/examples/eval_qwen3vl_tpu.sh` writes shard
+directories like `shard-0007/`, uploads each shard to GCS immediately, and writes
+`_SUCCESS` last. A retry skips any shard whose GCS `_SUCCESS` exists and
+recomputes missing/incomplete shards.
+
+Shard counts:
+
+```text
+mmmu_pro_vision: 2048
+cv_bench: 128
+chartqa: 256
+realworldqa: 256
+vstar_bench: 64
+```
+
+The queue `max_retries` is intentionally high (`100`) because spot/preemptible
+TPUs may die repeatedly. Completion means all expected GCS `_SUCCESS` markers
+exist and `merge_shards.py` succeeds; a shard directory without `_SUCCESS` is not
+considered complete.
+
 Before resetting failed tasks, stop stale polling sessions that point at
 suspended/dead queued resources. In the June 2026 incident, stale sessions
 `000004` and `000006` immediately consumed retries after a reset, while healthy

@@ -14,18 +14,25 @@ from jobman.envs.conda import CONDA
 from jobman.envs.venv import VENV
 from jobman.command import COMMAND
 from jobman.queue import Queue, QueueRunner, create_env_wrapper
+from jobman.state import DiskFullError, atomic_save_omegaconf, atomic_write_text
 
 from jobman.utils import setup_logger
 
 class Job:
 
     # Valid job statuses
-    STATUS_QUEUEING = "QUEUEING"      # Waiting for TPU allocation
+    STATUS_REQUESTING = "REQUESTING"  # Actively requesting/polling allocation
+    STATUS_QUEUED = "QUEUED"          # Queued resource exists, TPU not ready
+    STATUS_QUEUEING = STATUS_REQUESTING  # Backward-compatible alias
+    STATUS_READY = "READY"            # TPU ready, setup can begin
     STATUS_RUNNING = "RUNNING"        # TPU ready, job executing
+    STATUS_RUNNING_TASK = "RUNNING_TASK"  # A queue task is claimed and running
     STATUS_PREEMPTED = "PREEMPTED"    # TPU was preempted
     STATUS_IDLE = "IDLE"              # TPU ready but job stopped
     STATUS_PREFIX_FAIL = "PREFIX_FAIL"  # Prefix script failed
     STATUS_DEAD = "DEAD"              # TPU deleted/gone
+    STATUS_DISK_FULL = "DISK_FULL"
+    STATUS_CONFIG_ERROR = "CONFIG_ERROR"
 
     def __init__(self, cfg):
 
@@ -108,7 +115,7 @@ class Job:
     def write_status(self, status):
         """Write job status to .job_status file for fast status checks."""
         status_file = Path(self.dir) / '.job_status'
-        status_file.write_text(status)
+        atomic_write_text(status_file, status, make_backup=False)
 
     @staticmethod
     def read_status(job_dir):
@@ -120,13 +127,17 @@ class Job:
 
     def request(self):
         self.logger.info("Checking TPU status...")
-        self.write_status(self.STATUS_QUEUEING)
+        self.write_status(self.STATUS_REQUESTING)
         ready, tpu_state = self.tpu.check_and_maybe_delete()
 
         if not ready:
             # Write more specific status if TPU was preempted/terminated
             if tpu_state in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED"}:
                 self.write_status(self.STATUS_PREEMPTED)
+            elif tpu_state == "QUEUEING":
+                self.write_status(self.STATUS_QUEUED)
+            else:
+                self.write_status(self.STATUS_REQUESTING)
             self.logger.info("Requesting TPU...")
             success = self.tpu.request()
             if not success:
@@ -138,9 +149,9 @@ class Job:
         identity = self.tpu.get_identity()
         self.cfg.tpu.instance_id = identity.get("id")
         self.cfg.tpu.instance_create_time = identity.get("create_time")
-        OmegaConf.save(self.cfg, Path(self.dir) / "config.yaml")
+        atomic_save_omegaconf(Path(self.dir) / "config.yaml", self.cfg)
 
-        self.write_status(self.STATUS_RUNNING)
+        self.write_status(self.STATUS_READY)
         return True
 
     def setup(self, force=False):
@@ -246,6 +257,7 @@ class Job:
                 current_task = task
                 task_id = task['id']
                 self.logger.info(f"Starting task '{task_id}'")
+                self.write_status(self.STATUS_RUNNING_TASK)
 
                 # Log task details to queue log
                 self.queue_logger.info(f"")
@@ -262,6 +274,7 @@ class Job:
                         tasks_completed += 1
                         self.logger.info(f"Task '{task_id}' completed successfully")
                         self.queue_logger.info(f"<<< COMPLETED: {task_id}")
+                        self.write_status(self.STATUS_RUNNING)
                     elif status == 'interrupted':
                         # SSH failure (likely preemption) - will retry
                         self.queue.release_task(task_id, self.id, status='interrupted')
@@ -274,6 +287,7 @@ class Job:
                         tasks_failed += 1
                         self.logger.error(f"Task '{task_id}' failed (non-zero exit)")
                         self.queue_logger.error(f"<<< FAILED: {task_id} (non-zero exit code)")
+                        self.write_status(self.STATUS_RUNNING)
                         # Continue to next task instead of stopping
                 except RuntimeError:
                     # SSH failure - break out and let the loop restart
@@ -290,12 +304,14 @@ class Job:
             # Clean up current task on interrupt
             if current_task:
                 self.queue.release_task(current_task['id'], self.id, status='interrupted')
+                self.write_status(self.STATUS_PREEMPTED)
             raise
 
         except Exception:
             # Clean up current task on error (likely preemption)
             if current_task:
                 self.queue.release_task(current_task['id'], self.id, status='interrupted')
+                self.write_status(self.STATUS_PREEMPTED)
             raise
 
         self.logger.info(f"Queue mode: completed {tasks_completed}, failed {tasks_failed}")
@@ -320,6 +336,7 @@ class Job:
                     # Setup succeeded, now execute
                     if self.queue_mode:
                         self.logger.info("Running in QUEUE MODE")
+                        self.write_status(self.STATUS_RUNNING)
                         # force_prefix forces only prefix re-run, force forces everything including prefix
                         prefix_force = force or force_prefix
                         if not self.execute_queue(force=prefix_force):
@@ -330,6 +347,14 @@ class Job:
 
             except KeyboardInterrupt:
                 self.logger.warning("Job interrupted by user")
+                return False
+
+            except DiskFullError as e:
+                self.logger.exception(f"Job failed because local disk is too full: {e}")
+                try:
+                    self.write_status(self.STATUS_DISK_FULL)
+                except Exception:
+                    pass
                 return False
 
             except Exception as e:

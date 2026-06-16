@@ -1,5 +1,6 @@
 # jobman/cli.py
 import os
+import re
 import click
 import subprocess
 from pathlib import Path
@@ -8,6 +9,95 @@ from omegaconf import OmegaConf
 from jobman.jobman import JobMan
 
 from jobman.utils import setup_logger
+
+CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
+
+
+class HelpAliasesGroup(click.Group):
+    """Click group that gives every subcommand both -h and --help."""
+
+    def command(self, *args, **kwargs):
+        kwargs.setdefault("context_settings", CONTEXT_SETTINGS)
+        return super().command(*args, **kwargs)
+
+    def group(self, *args, **kwargs):
+        kwargs.setdefault("context_settings", CONTEXT_SETTINGS)
+        kwargs.setdefault("cls", HelpAliasesGroup)
+        return super().group(*args, **kwargs)
+
+
+def _tail_text(path, lines=80):
+    path = Path(path)
+    if not path.exists():
+        return ""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        end = f.tell()
+        block_size = 8192
+        blocks = []
+        line_count = 0
+        while end > 0 and line_count <= lines:
+            read_size = min(block_size, end)
+            end -= read_size
+            f.seek(end)
+            block = f.read(read_size)
+            blocks.append(block)
+            line_count += block.count(b"\n")
+        data = b"".join(reversed(blocks))
+    return data.decode("utf-8", errors="replace").splitlines()[-lines:]
+
+
+def _print_tail(path, lines=80):
+    path = Path(path)
+    print(f"\n==> {path} <==")
+    if not path.exists():
+        print("(missing)")
+        return
+    tail = _tail_text(path, lines)
+    if not tail:
+        print("(empty)")
+        return
+    print("\n".join(tail))
+
+
+def _get_job_meta(job_id):
+    jm = JobMan()
+    with jm.with_meta_lock() as meta:
+        if job_id not in meta:
+            raise click.ClickException(f"Job ID not found: {job_id}")
+        return jm, meta[job_id]
+
+
+def _task_log_root(job_dir):
+    return Path(job_dir).parent.parent / "tasks"
+
+
+def _find_task_logs_for_job(job_dir, job_id, worker=None, task=None):
+    root = _task_log_root(job_dir)
+    if not root.exists():
+        return []
+    worker_glob = "*" if worker is None else str(worker)
+    pattern = f"run_*_job{job_id}_worker_{worker_glob}.log"
+    search_roots = [root / task] if task else [root]
+    matches = []
+    for search_root in search_roots:
+        if search_root.exists():
+            matches.extend(search_root.rglob(pattern))
+    return sorted(matches, key=lambda p: (p.stat().st_mtime, str(p)))
+
+
+def _find_task_meta_for_job(job_dir, job_id, task=None):
+    root = _task_log_root(job_dir)
+    if not root.exists():
+        return []
+    pattern = f"run_*_job{job_id}_meta.yaml"
+    search_roots = [root / task] if task else [root]
+    matches = []
+    for search_root in search_roots:
+        if search_root.exists():
+            matches.extend(search_root.rglob(pattern))
+    return sorted(matches, key=lambda p: (p.stat().st_mtime, str(p)))
+
 
 def get_cfg(job_id):
     jm = JobMan()  
@@ -27,7 +117,7 @@ def get_cfg(job_id):
     
     return cfg
         
-@click.group()
+@click.group(cls=HelpAliasesGroup, context_settings=CONTEXT_SETTINGS)
 def cli():
     """JobMan CLI: manage TPU jobs."""
     pass
@@ -88,6 +178,16 @@ def reboot(job_ids, force, force_prefix):
     for job_id in job_ids:
         jm.stop_job(job_id)
         jm.start_job(job_id, force=force, force_prefix=force_prefix)
+
+@cli.command(name="refresh")
+@click.argument("job_ids", type=str, nargs=-1, required=True)
+@click.option("--force", is_flag=True, help="Force re-run ALL setup steps after refresh")
+@click.option("--force-prefix", is_flag=True, help="Force re-run only prefix scripts after refresh")
+def refresh(job_ids, force, force_prefix):
+    """Restart controller tmux loops without releasing tasks or deleting TPU resources."""
+    jm = JobMan()
+    for job_id in job_ids:
+        jm.refresh_job(job_id, force=force, force_prefix=force_prefix)
 
 @cli.command(name="requeue")
 @click.argument("job_id", type=str)
@@ -154,18 +254,228 @@ def list_jobs():
     """List all jobs and their status."""
     jm = JobMan()
     jm.list_jobs()
+
+@cli.command(name="logs")
+@click.argument("job_id", type=str)
+@click.option("--worker", default="0", help="Worker index to show, or 'all'. Defaults to 0.")
+@click.option("--task", default=None, help="Restrict to one queue task id.")
+@click.option("--kind", type=click.Choice(["auto", "task", "job", "queue", "all"]), default="auto",
+              help="Which log family to show.")
+@click.option("--lines", default=80, show_default=True, help="Number of lines to show from each log.")
+def logs(job_id, worker, task, kind, lines):
+    """Show logs for a Jobman job, defaulting to queue task worker 0."""
+    _, job_meta = _get_job_meta(job_id)
+    job_dir = Path(job_meta["job_dir"])
+    log_dir = job_dir / "logs"
+
+    if worker == "all":
+        worker_filter = None
+    else:
+        try:
+            worker_filter = int(worker)
+        except ValueError:
+            raise click.ClickException("--worker must be an integer or 'all'")
+
+    shown = False
+
+    if kind in {"auto", "task", "all"}:
+        task_logs = _find_task_logs_for_job(job_dir, job_id, worker=worker_filter, task=task)
+        if task_logs:
+            logs_to_show = task_logs if worker_filter is None else task_logs[-1:]
+            for path in logs_to_show:
+                _print_tail(path, lines)
+            shown = True
+            if kind == "auto":
+                return
+        elif kind == "task":
+            print(f"No task worker logs found for job {job_id}.")
+            return
+
+    if kind in {"auto", "queue", "all"}:
+        queue_logs = []
+        if (log_dir / "queue.log").exists():
+            queue_logs.append(log_dir / "queue.log")
+        queue_worker_glob = "*" if worker_filter is None else str(worker_filter)
+        queue_logs.extend(sorted(log_dir.glob(f"queue_worker_{queue_worker_glob}.log")))
+        if queue_logs:
+            for path in queue_logs:
+                _print_tail(path, lines)
+            shown = True
+            if kind == "auto":
+                return
+        elif kind == "queue":
+            print(f"No queue logs found for job {job_id}.")
+            return
+
+    if kind in {"auto", "job", "all"}:
+        job_log = log_dir / "job.log"
+        _print_tail(job_log, lines)
+        shown = True
+
+    if not shown:
+        print(f"No logs found for job {job_id}.")
+
+
+@cli.command(name="why-failed")
+@click.argument("job_id", type=str)
+@click.option("--lines", default=200, show_default=True, help="Lines to inspect from recent logs.")
+def why_failed(job_id, lines):
+    """Summarize the likely reason a job failed or stopped."""
+    from omegaconf import OmegaConf
+    from jobman.job import Job
+
+    jm, job_meta = _get_job_meta(job_id)
+    job_dir = Path(job_meta["job_dir"])
+    cfg_path = Path(job_meta["config_path"])
+    log_dir = job_dir / "logs"
+    session_name = job_meta.get("session_name", f"job_{job_id}")
+    has_tmux = jm.check_tmux_session(session_name)
+    file_status = Job.read_status(job_dir) or "UNKNOWN"
+
+    print(f"Job: {job_id}")
+    print(f"Name: {job_meta.get('name') or job_meta.get('job_name', 'unknown')}")
+    print(f"Status file: {file_status}")
+    print(f"Controller tmux: {'running' if has_tmux else 'not running'}")
+    print(f"Job dir: {job_dir}")
+
+    queue_task = None
+    cfg = None
+    if cfg_path.exists():
+        cfg = OmegaConf.load(cfg_path)
+        queue_cfg = getattr(cfg.job, "queue", None)
+        if queue_cfg and queue_cfg.get("enabled", False):
+            queue_config_path = queue_cfg.get("config")
+            if queue_config_path:
+                queue_config_path = Path(queue_config_path)
+                if not queue_config_path.is_absolute():
+                    queue_config_path = job_dir.parent.parent.parent / queue_config_path
+                try:
+                    from jobman.queue import Queue
+                    q = Queue(queue_config_path, setup_logger(stdout=False))
+                    queue_task = q.find_task_by_job(job_id)
+                    if queue_task:
+                        print(f"Current queue task: {queue_task}")
+                except Exception as e:
+                    print(f"Queue lookup: failed ({e})")
+
+    recent_logs = []
+    for path in [log_dir / "job.log", log_dir / "queue.log", log_dir / "tpu.log"]:
+        if path.exists():
+            recent_logs.append(path)
+    task_logs = _find_task_logs_for_job(job_dir, job_id)
+    if task_logs:
+        recent_logs.extend(task_logs[-4:])
+    meta_files = _find_task_meta_for_job(job_dir, job_id)
+    if meta_files:
+        latest_meta = meta_files[-1]
+        print(f"Latest task metadata: {latest_meta}")
+        try:
+            meta = OmegaConf.to_container(OmegaConf.load(latest_meta), resolve=True)
+            if meta.get("status"):
+                print(f"Latest task metadata status: {meta.get('status')}")
+            if meta.get("worker_exit_codes"):
+                print(f"Worker exit codes: {meta.get('worker_exit_codes')}")
+        except Exception as e:
+            print(f"Could not read latest task metadata: {e}")
+
+    log_text = []
+    for path in recent_logs:
+        log_text.extend(_tail_text(path, lines))
+    joined = "\n".join(log_text)
+    lower = joined.lower()
+
+    reasons = []
+    if file_status == "DISK_FULL" or "no space left on device" in lower or "disk_full" in lower:
+        reasons.append("Local disk was full, so Jobman could not safely write state or logs.")
+    if "terminal state \"preempted\"" in lower or "terminal state 'preempted'" in lower:
+        reasons.append("GCloud says the TPU reached terminal state PREEMPTED; the VM is gone and cannot be reused.")
+    if (
+        "ssh failed after" in lower
+        or "ssh connection failed" in lower
+        or "exit code [255]" in lower
+        or "return code [255]" in lower
+        or "connection closed by remote host" in lower
+        or "connection timed out" in lower
+    ):
+        reasons.append("SSH to the TPU failed repeatedly, which usually means the TPU was preempted or unreachable.")
+    if "preempt" in lower:
+        reasons.append("Logs mention preemption.")
+    if "host key verification failed" in lower:
+        reasons.append("SSH host key verification failed; refresh known_hosts/SSH flags or retry with the current strict-checking settings.")
+    if "maintenance event" in lower:
+        reasons.append("GCloud reported a TPU maintenance event.")
+    if "already_exists" in lower or "already exists" in lower:
+        reasons.append("A queued resource with this name already existed; newer Jobman should attach/poll instead of treating this as fatal.")
+    if "required prefix failed" in lower or "prefix_fail" in lower:
+        reasons.append("A required prefix/setup step failed before task execution.")
+    if "failed to submit queued resource" in lower:
+        reasons.append("Queued-resource creation failed; inspect tpu.log for the GCloud error.")
+    if "non-zero exit" in lower or "setup failed" in lower:
+        reasons.append("The remote command or setup returned a non-zero exit code.")
+    if file_status == "PREFIX_FAIL":
+        reasons.append("Job status is PREFIX_FAIL; rerun after fixing setup with `jobman refresh JOB_ID --force-prefix`.")
+    if file_status == "PREEMPTED":
+        reasons.append("Job status is PREEMPTED; task should be retried unless queue state was manually changed.")
+
+    print("\nLikely reason:")
+    if reasons:
+        for reason in dict.fromkeys(reasons):
+            print(f"- {reason}")
+    else:
+        print("- No known failure pattern found in recent logs.")
+
+    if recent_logs:
+        print("\nLogs inspected:")
+        for path in recent_logs:
+            print(f"- {path}")
+    else:
+        print("\nNo recent logs found to inspect.")
     
 @cli.command()
-def billing():
+@click.option("--project", "project_id", required=True, help="Project containing the BigQuery billing export table.")
+@click.option("--dataset", "dataset_id", required=True, help="BigQuery dataset containing the billing export.")
+@click.option("--table", "table_id", default=None, help="Billing export table ID.")
+@click.option("--billing-account", "billing_account_id", default=None,
+              help="Billing account ID; used to infer gcp_billing_export_resource_v1_<ID> if --table is omitted.")
+@click.option("--start", "start_iso", required=True, help="Inclusive start timestamp, e.g. 2026-06-01T00:00:00Z.")
+@click.option("--end", "end_iso", required=True, help="Exclusive end timestamp, e.g. 2026-06-17T00:00:00Z.")
+@click.option("--billing-project", default=None, help="Project to bill the BigQuery query to. Defaults to --project.")
+@click.option("--filter-project", "filter_gcp_project_id", default=None,
+              help="Only include spend for this consumed GCP project.id.")
+@click.option("--output-csv", default=None, help="Write daily category summary CSV.")
+@click.option("--raw-output-csv", default=None, help="Write raw categorized rows CSV.")
+def billing(project_id, dataset_id, table_id, billing_account_id, start_iso, end_iso,
+            billing_project, filter_gcp_project_id, output_csv, raw_output_csv):
     """Run billing report profiler."""
     from jobman.profilers.billing_report import main as run_billing_report
-    run_billing_report()
+    try:
+        run_billing_report(
+            project_id=project_id,
+            dataset_id=dataset_id,
+            table_id=table_id,
+            billing_account_id=billing_account_id,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            billing_project=billing_project,
+            filter_gcp_project_id=filter_gcp_project_id,
+            output_csv=output_csv,
+            raw_output_csv=raw_output_csv,
+        )
+    except Exception as e:
+        raise click.ClickException(str(e))
 
 @cli.command()
-def quota():
+@click.option("--project", "project_id", default=None, help="GCP project. Defaults to current gcloud project.")
+@click.option("--zone", "zones", multiple=True, help="Zone to inspect. Can be passed multiple times.")
+@click.option("--quota", "quota_overrides", multiple=True,
+              help="Expected TPU quota override: zone:type-schedule=cores, e.g. us-central1-a:v5p-preemptible=192")
+def quota(project_id, zones, quota_overrides):
     """Run quota usage profiler."""
     from jobman.profilers.quota_report import main as run_quota_report
-    run_quota_report()
+    try:
+        run_quota_report(project_id=project_id, zones=zones, quota_overrides=quota_overrides)
+    except Exception as e:
+        raise click.ClickException(str(e))
 
 @cli.command()
 def storage():
@@ -182,7 +492,9 @@ def storage():
 @click.option("--task", type=str, default=None, help="Show details for a specific task")
 @click.option("--cleanup", is_flag=True, help="Remove stale 'running' entries for jobs that are not actually running")
 @click.option("--done", is_flag=True, help="Show all completed tasks (including hidden)")
-def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done):
+@click.option("--validate", "validate_queue", is_flag=True, help="Validate queue YAML and task run blocks")
+@click.option("--repair", is_flag=True, help="Repair queue state by recovering backups and cleaning stale entries")
+def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair):
     """View or manage task queue status."""
     from tabulate import tabulate
     from jobman.queue import Queue
@@ -194,19 +506,141 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
     logger = setup_logger(stdout=True)
     q = Queue(config_path, logger)
 
+    def _running_job_sets():
+        from jobman.jobman import JobMan
+        from jobman.job import Job
+        jm = JobMan()
+        running_job_ids = set()
+        known_job_ids = set()
+        active_statuses = {"RUNNING", "RUNNING_TASK", "READY", "IDLE", "REQUESTING", "QUEUED", "QUEUEING"}
+        with jm.with_meta_lock() as meta:
+            for job_id, job_meta in meta.items():
+                known_job_ids.add(job_id)
+                session_name = job_meta.get('session_name', f'job_{job_id}')
+                job_dir = job_meta.get('job_dir')
+                job_status = Job.read_status(job_dir) if job_dir else None
+                if jm.check_tmux_session(session_name):
+                    running_job_ids.add(job_id)
+                elif job_status in active_statuses:
+                    # Be conservative: controller/tmux visibility can race or be
+                    # unavailable from restricted shells, while the TPU task may
+                    # still be alive. Do not auto-release these claims.
+                    running_job_ids.add(job_id)
+        return running_job_ids, known_job_ids
+
+    def _validate_queue():
+        errors = []
+        warnings = []
+        seen = set()
+        expected_shards = {
+            'mmmu_pro_vision': '2048',
+            'cv_bench': '128',
+            'chartqa': '256',
+            'realworldqa': '256',
+            'vstar_bench': '64',
+        }
+        for accel, tasks in q.tasks_by_accelerator.items():
+            for task_cfg in tasks:
+                task_id = task_cfg.get('id')
+                if not task_id:
+                    errors.append(f"{accel}: task missing id")
+                    continue
+                if task_id in seen:
+                    errors.append(f"duplicate task id: {task_id}")
+                seen.add(task_id)
+                run = task_cfg.get('run', '') or ''
+                if '${' in run:
+                    errors.append(f"{task_id}: run block contains OmegaConf-style '${{...}}' interpolation")
+                for empty_key in ('RUN_NAME', 'MODEL_PATH', 'NUM_HOSTS', 'TP', 'CHIPS_PER_PROCESS_BOUNDS'):
+                    if re.search(rf'\b{empty_key}=""', run):
+                        errors.append(f"{task_id}: {empty_key} is explicitly empty")
+                if 'LOCAL_OUTPUT="/home/rebecca/lmms_eval/"' in run:
+                    errors.append(f"{task_id}: LOCAL_OUTPUT points at lmms_eval root")
+                if 'GCS_OUTPUT="gs://rebecca_central1/lmms_eval/"' in run:
+                    errors.append(f"{task_id}: GCS_OUTPUT points at lmms_eval bucket root")
+                if 'RESUME_SHARDED=1' in run:
+                    shard_match = re.search(r'RESUME_TOTAL_SHARDS="([^"]+)"', run)
+                    if not shard_match:
+                        errors.append(f"{task_id}: RESUME_SHARDED=1 but RESUME_TOTAL_SHARDS is missing")
+                    else:
+                        shard_count = shard_match.group(1)
+                        task_match = re.search(r'TASKS="([^"]+)"', run)
+                        task_name = task_match.group(1) if task_match else ''
+                        for token, expected in expected_shards.items():
+                            if token in task_name and shard_count != expected:
+                                errors.append(
+                                    f"{task_id}: RESUME_TOTAL_SHARDS={shard_count}, expected {expected} for {token}"
+                                )
+                else:
+                    warnings.append(f"{task_id}: RESUME_SHARDED is not enabled")
+
+        if warnings:
+            print("Warnings:")
+            for msg in warnings:
+                print(f"  - {msg}")
+        if errors:
+            print("Validation failed:")
+            for msg in errors:
+                print(f"  - {msg}")
+            raise SystemExit(1)
+        print(f"Queue validation passed: {len(seen)} task(s)")
+
+    def _repair_queue_state(verbose=True):
+        running_job_ids, known_job_ids = _running_job_sets()
+        cleaned_count = 0
+        with q._with_state_lock() as state:
+            tasks_state = state.get('tasks', {})
+            for task_id, task_state in tasks_state.items():
+                running = task_state.get('running', [])
+                stale = []
+                for entry in running:
+                    job_id = entry.get('job_id')
+                    if job_id not in running_job_ids or job_id not in known_job_ids:
+                        stale.append(entry)
+                for entry in stale:
+                    running.remove(entry)
+                    history = task_state.setdefault('history', [])
+                    from datetime import datetime
+                    history.append({
+                        'job_id': entry.get('job_id'),
+                        'started': entry.get('started'),
+                        'ended': datetime.now().isoformat(),
+                        'status': 'stale_cleanup'
+                    })
+                    if verbose:
+                        print(f"  Repaired: released stale claim for task '{task_id}' job {entry.get('job_id')}")
+                    cleaned_count += 1
+                task_state['running'] = running
+        if verbose:
+            print(f"Repair complete: cleaned {cleaned_count} stale running entr{'y' if cleaned_count == 1 else 'ies'}.")
+            print(f"State file: {q.state_path}")
+        elif cleaned_count:
+            print(f"Auto-repaired {cleaned_count} stale running entr{'y' if cleaned_count == 1 else 'ies'}.")
+        return cleaned_count
+
+    def _resume_total_shards(task_cfg):
+        run = task_cfg.get('run', '') or ''
+        if 'RESUME_SHARDED=1' not in run:
+            return "-"
+        shard_match = re.search(r'RESUME_TOTAL_SHARDS="?([0-9]+)"?', run)
+        return shard_match.group(1) if shard_match else "?"
+
+    if validate_queue:
+        _validate_queue()
+        return
+
+    if repair:
+        _repair_queue_state()
+        return
+
+    _repair_queue_state(verbose=False)
+
     if cleanup:
         # Find jobs that are actually running (have active tmux sessions AND exist in metadata)
-        from jobman.jobman import JobMan
-        jm = JobMan()
         running_job_ids = set()
         known_job_ids = set()  # All jobs in metadata (running or not)
         try:
-            with jm.with_meta_lock() as meta:
-                for job_id, job_meta in meta.items():
-                    known_job_ids.add(job_id)
-                    session_name = job_meta.get('session_name', f'job_{job_id}')
-                    if jm.check_tmux_session(session_name):
-                        running_job_ids.add(job_id)
+            running_job_ids, known_job_ids = _running_job_sets()
         except Exception:
             pass
 
@@ -284,6 +718,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                         f"{task_id} {hidden_marker}".strip(),
                         accel,
                         status,
+                        _resume_total_shards(task),
                         job_id,
                         run_count,
                         fail_count if fail_count > 0 else "-",
@@ -292,7 +727,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
 
             if rows:
                 print(f"\n=== Completed Tasks ({len(rows)} total) ===\n")
-                headers = ["Task ID", "Accelerator", "Status", "Last Job", "Runs", "Fails", "Completed At"]
+                headers = ["Task ID", "Accelerator", "Status", "Total Shards", "Last Job", "Runs", "Fails", "Completed At"]
                 print(tabulate(rows, headers=headers, tablefmt="github"))
             else:
                 print("\nNo completed tasks found.")
@@ -358,6 +793,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         print(f"  Env: {task_config.get('env', 'N/A')}")
         print(f"  Workdir: {task_config.get('workdir', 'N/A')}")
         print(f"  Run: {task_config.get('run', 'N/A')}")
+        print(f"  Total Shards: {_resume_total_shards(task_config)}")
         print(f"  Max Jobs: {task_config.get('max_jobs', 1)}")
         print(f"  Max Retries: {task_config.get('max_retries') or q.max_retries}")
         depends_on = task_config.get('depends_on')
@@ -467,10 +903,10 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                         has_tmux = jm.check_tmux_session(session_name)
                         if has_tmux:
                             job_status = Job.read_status(job_dir)
-                            if job_status in {"RUNNING"}:
+                            if job_status in {"RUNNING", "RUNNING_TASK", "READY", "IDLE"}:
                                 running_jobs.add(job_id)
-                            elif job_status in {"QUEUEING", "PREEMPTED"} or job_status is None:
-                                # QUEUEING, PREEMPTED, or no status file = waiting for TPU
+                            elif job_status in {"REQUESTING", "QUEUED", "QUEUEING", "PREEMPTED"} or job_status is None:
+                                # REQUESTING/QUEUED/PREEMPTED/no status file = waiting for TPU
                                 queueing_jobs.add(job_id)
                             else:
                                 # Other statuses with tmux = assume queueing
@@ -586,6 +1022,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                         task_id,
                         status,
                         running_jobs_str,
+                        _resume_total_shards(task),
                         run_count,
                         fails_str
                     ])
@@ -620,7 +1057,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     print(f"Stopped: {' '.join(stopped_ids)} ({len(stopped_ids)})")
                 print(f"Tasks: {done_count} done, {running_count} running, {pending_count} pending, {waiting_count} waiting ({total_tasks} total)")
                 if rows:
-                    headers = ["Task ID", "Status", "Running Jobs", "Runs", "Fails"]
+                    headers = ["Task ID", "Status", "Running Jobs", "Total Shards", "Runs", "Fails"]
                     print(tabulate(rows, headers=headers, tablefmt="github"))
                 if hidden_done > 0 or hidden_pending > 0 or hidden_waiting > 0:
                     hidden_parts = []

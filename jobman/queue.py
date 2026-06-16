@@ -8,12 +8,14 @@ import os
 import fcntl
 import json
 import time
+import hashlib
 from pathlib import Path
 from datetime import datetime
 from contextlib import contextmanager
 from omegaconf import OmegaConf
 
 from jobman.runner import MultiWorkerRunner
+from jobman.state import atomic_save_omegaconf, atomic_write_json, load_yaml_recover
 
 
 class Queue:
@@ -82,13 +84,9 @@ class Queue:
         with open(self.lock_path, 'r+') as lock_fp:
             fcntl.flock(lock_fp, fcntl.LOCK_EX)
             try:
-                if self.state_path.exists():
-                    state = OmegaConf.load(self.state_path)
-                    state = OmegaConf.to_container(state, resolve=True) or {}
-                else:
-                    state = {}
+                state = load_yaml_recover(self.state_path, default={}, logger=self.logger)
                 yield state
-                OmegaConf.save(OmegaConf.create(state), self.state_path)
+                atomic_save_omegaconf(self.state_path, state)
             finally:
                 fcntl.flock(lock_fp, fcntl.LOCK_UN)
 
@@ -244,9 +242,20 @@ class Queue:
             return None
 
         # Found a task! Claim it.
+        repo_url, default_branch = self.get_repo_info(task.get('repo'))
+        branch = task.get('branch') or default_branch
+        run_block = task.get('run', '') or ''
         running.append({
             'job_id': job_id,
-            'started': datetime.now().isoformat()
+            'started': datetime.now().isoformat(),
+            'task_config': {
+                'repo': task.get('repo'),
+                'repo_url': repo_url,
+                'branch': branch,
+                'workdir': self.get_task_workdir(task),
+                'run_hash': hashlib.sha256(run_block.encode('utf-8')).hexdigest(),
+                'queue_config': str(self.config_path),
+            }
         })
         task_state['running'] = running
 
@@ -498,7 +507,9 @@ class QueueRunner(MultiWorkerRunner):
             'status': status,
             'timestamp': datetime.now().isoformat(),
         }
-        OmegaConf.save(OmegaConf.create(metadata), meta_file)
+        if hasattr(self, '_worker_exit_codes'):
+            metadata['worker_exit_codes'] = dict(self._worker_exit_codes)
+        atomic_save_omegaconf(meta_file, metadata)
 
     def run_prefix(self, force=False):
         """
@@ -622,7 +633,7 @@ exit 0  # Always succeed - prefix errors are non-fatal
             'completed_at': datetime.now().isoformat(),
             'tpu_identity': self._current_tpu_identity(),
         }
-        self._prefix_done_marker.write_text(json.dumps(marker, indent=2, sort_keys=True))
+        atomic_write_json(self._prefix_done_marker, marker)
         if all_success:
             self.logger.info("[Prefix] All prefix scripts completed successfully")
         else:
@@ -659,6 +670,9 @@ exit 0  # Always succeed - prefix errors are non-fatal
         """Run a single task: clone repo and execute command."""
         self.current_task = task
         task_id = task['id']
+        self._retry_attempted = False
+        self._last_exit_code = 0
+        self._worker_exit_codes = {}
 
         # Clear cached run number for new task
         if hasattr(self, '_current_run_number'):
@@ -822,6 +836,9 @@ echo "========================================"
         self.logger.info(f"{self.action} worker {i}: running setup...")
         for rc in self._get_setup_steps(i):
             self._last_exit_code = rc
+            if not hasattr(self, '_worker_exit_codes'):
+                self._worker_exit_codes = {}
+            self._worker_exit_codes[i] = rc
             self.logger.info(f"{self.action} worker {i}: command returned exit code {rc}")
             if rc != 0:
                 self.logger.error(f"{self.action} worker {i}: setup failed (exit code {rc}).")

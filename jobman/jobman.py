@@ -17,6 +17,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from jobman.job import Job
 from jobman.tpu import TPU
 from jobman.utils import setup_logger
+from jobman.state import (
+    atomic_save_omegaconf,
+    atomic_write_json,
+    atomic_write_text,
+    load_json_recover,
+)
 
 BASE_DIR = Path(__file__).resolve().parent 
 jobs_dir = (BASE_DIR / ".." / "jobs").resolve()
@@ -55,11 +61,6 @@ def infer_num_workers(accelerator: str) -> int:
     else:
         raise ValueError(f"Unknown TPU version in accelerator: {accelerator}")
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
-
 class JobMan:
 
     def __init__(self):
@@ -72,18 +73,18 @@ class JobMan:
         if not self.lock_file.exists():
             self.lock_file.touch()
         if not self.meta_file.exists():
-            _atomic_write_text(self.meta_file, "{}\n")
+            atomic_write_text(self.meta_file, "{}\n", make_backup=False)
         if not self.cntr_file.exists():
-            _atomic_write_text(self.cntr_file, "0\n")
+            atomic_write_text(self.cntr_file, "0\n", make_backup=False)
         
     @contextmanager
     def with_meta_lock(self):
         with open(self.lock_file, "r+") as lock_fp:
             fcntl.flock(lock_fp, fcntl.LOCK_EX)
             try:
-                meta = json.loads(self.meta_file.read_text())
+                meta = load_json_recover(self.meta_file, default={}, logger=self.logger)
                 yield meta
-                self.meta_file.write_text(json.dumps(meta, indent=2))
+                atomic_write_json(self.meta_file, meta)
             finally:
                 fcntl.flock(lock_fp, fcntl.LOCK_UN)
             
@@ -186,7 +187,7 @@ class JobMan:
         cfg.job.worker_num = worker_num if worker_num is not None else None
         cfg.job.name = f"{cfg.job.name}_{suffix}"
         cfg.tpu.name = f"{cfg.tpu.name}_{suffix}"
-        OmegaConf.save(cfg, job_dir / "config.yaml")
+        atomic_save_omegaconf(job_dir / "config.yaml", cfg)
 
         with self.with_meta_lock() as meta:
             meta[job_id] = {
@@ -204,7 +205,7 @@ class JobMan:
             fcntl.flock(lock_fp, fcntl.LOCK_EX)
             current = int(self.cntr_file.read_text())
             next_id = current + 1
-            self.cntr_file.write_text(str(next_id))
+            atomic_write_text(self.cntr_file, str(next_id))
             fcntl.flock(lock_fp, fcntl.LOCK_UN)
             return f"{next_id:06d}"
     
@@ -235,6 +236,19 @@ class JobMan:
 
         self.logger.info(f"Job {job_id} started. See logs at {str(log_file)}.")
         self.logger.info(f"Config snapshot saved at {str(config_path)}. Modify the snapshot if you need to resume the job.")
+
+    def refresh_job(self, job_id, force=False, force_prefix=False):
+        """Restart the controller tmux loop without releasing queue tasks or deleting TPU resources."""
+        with self.with_meta_lock() as meta:
+            if job_id not in meta:
+                raise ValueError(f"No metadata found for job {job_id}")
+            job_meta = meta[job_id]
+
+        session_name = job_meta.get("session_name", f"job_{job_id}")
+        if self.check_tmux_session(session_name):
+            subprocess.run(["tmux", "kill-session", "-t", session_name], check=True)
+            self.logger.info(f"Stopped controller session {session_name} without changing queue state")
+        self.start_job(job_id, force=force, force_prefix=force_prefix)
     
     def check_tmux_session(self, session_name: str) -> bool:
         return subprocess.run(
@@ -277,9 +291,9 @@ class JobMan:
         if job_dir:
             status_file = Path(job_dir) / '.job_status'
             try:
-                status_file.write_text(status)
-            except Exception:
-                pass  # Best effort
+                atomic_write_text(status_file, status, make_backup=False)
+            except Exception as e:
+                self.logger.warning(f"Failed to write job status {status_file}: {e}")
 
     def _release_queue_tasks(self, job_id, job_meta):
         """Release any queue tasks claimed by this job."""
@@ -388,7 +402,7 @@ class JobMan:
         for row in rows:
             # row = [job_id, user, job_name, accelerator, zone, host0_ip, status]
             accelerator, zone, status = row[3], row[4], row[6]
-            if status not in {"RUNNING", "IDLE", "QUEUEING"}:
+            if status not in {"RUNNING", "RUNNING_TASK", "READY", "IDLE", "REQUESTING", "QUEUED"}:
                 continue
             if accelerator == "N/A" or zone == "N/A":
                 continue
@@ -413,6 +427,39 @@ class JobMan:
                 chip_strs = [f"{chip}-{cores}" for chip, cores in sorted(chips.items())]
                 print(f"  {zone}: {', '.join(chip_strs)}")
             
+    def _gcloud_tpu_state(self, cfg):
+        try:
+            return subprocess.run(
+                [
+                    "gcloud", "alpha", "compute", "tpus", "tpu-vm", "describe",
+                    cfg.tpu.name, "--zone", cfg.tpu.zone, "--format=value(state)"
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            ).stdout.strip()
+        except Exception:
+            return ""
+
+    def _gcloud_queued_resource_state(self, cfg):
+        if getattr(cfg.tpu, "allocation_mode", None) != "queued-resources":
+            return ""
+        try:
+            raw = subprocess.run(
+                [
+                    "gcloud", "compute", "tpus", "queued-resources", "describe",
+                    cfg.tpu.name, "--zone", cfg.tpu.zone, "--format=value(state)"
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            ).stdout.strip()
+        except Exception:
+            return ""
+        if not raw:
+            return ""
+        for segment in raw.split(";"):
+            segment = segment.strip()
+            if segment.startswith("state="):
+                return segment.split("=", 1)[1].strip()
+        return raw
+
     def fetch_job_info(self, job_id, job_meta):
         try:
             user = job_meta.get("user")
@@ -435,41 +482,30 @@ class JobMan:
             has_tmux = self.check_tmux_session(session_name)
             status_file = job_dir / '.job_status'
 
-            # Always use gcloud for accurate TPU state
-            try:
-                gcloud_state = subprocess.run(
-                    [
-                        "gcloud", "alpha", "compute", "tpus", "tpu-vm", "describe",
-                        cfg.tpu.name, "--zone", cfg.tpu.zone, "--format=value(state)"
-                    ],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-                ).stdout.strip()
-            except:
-                gcloud_state = ""
+            gcloud_state = self._gcloud_tpu_state(cfg) if cfg else ""
+            queued_state = self._gcloud_queued_resource_state(cfg) if cfg else ""
+            file_status = status_file.read_text().strip() if status_file.exists() else ""
 
             if has_tmux:
                 if gcloud_state in {"READY", "ACTIVE"}:
-                    status = "RUNNING"
+                    status = file_status if file_status in {"RUNNING_TASK", "READY", "IDLE"} else "READY"
+                elif queued_state in {"WAITING_FOR_RESOURCES", "PROVISIONING", "ACCEPTED"}:
+                    status = "QUEUED"
+                elif file_status:
+                    status = file_status
                 else:
-                    # TPU not ready (preempted/suspended/gone) - job will detect and requeue
-                    status = "QUEUEING"
+                    status = "REQUESTING"
             else:
-                # No tmux session - check status file first, then gcloud
-                if status_file.exists():
-                    file_status = status_file.read_text().strip()
-                    if file_status in {"IDLE", "DEAD", "PREFIX_FAIL"}:
-                        status = file_status
-                    elif gcloud_state in {"READY", "ACTIVE"}:
-                        status = "IDLE"
-                    else:
-                        status = "DEAD"
-                elif cfg:
-                    if gcloud_state in {"READY", "ACTIVE"}:
-                        status = "IDLE"
-                    else:
-                        status = "DEAD"
+                if gcloud_state in {"READY", "ACTIVE"}:
+                    status = "IDLE"
+                elif queued_state in {"WAITING_FOR_RESOURCES", "PROVISIONING", "ACCEPTED"}:
+                    status = "QUEUED"
+                elif file_status in {"PREFIX_FAIL", "DISK_FULL", "CONFIG_ERROR", "PREEMPTED"}:
+                    status = file_status
+                elif file_status in {"IDLE", "DEAD"}:
+                    status = file_status
                 else:
-                    status = "UNKNOWN"
+                    status = "DEAD" if cfg else "UNKNOWN"
 
             return [job_id, user, job_name, accelerator, zone, host0_ip, status]
         except Exception as e:
