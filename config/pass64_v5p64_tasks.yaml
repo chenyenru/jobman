@@ -1,6 +1,7 @@
 # Pass@64 eval queue for v5p spot workers.
-# One task = one model/benchmark run. The launcher uploads LOCAL_OUTPUT to
-# GCS_OUTPUT immediately after each run reaches the merge/check stage.
+# One task = one model/benchmark run. With RESUME_SHARDED=1, the launcher
+# uploads each completed logical shard to GCS immediately and writes _SUCCESS
+# last; retries skip GCS-complete shards before the final merge/check stage.
 
 repos:
   tpu_vero_eval: git@github.com:chenyenru/tpu-vero-eval.git
@@ -11,7 +12,7 @@ defaults:
   workdir: repo/tpu-vero-eval
   zone: us-central1-a
   max_jobs: 1
-  max_retries: 3
+  max_retries: 100
 
 accelerators:
   v5p-64:
@@ -19,12 +20,14 @@ accelerators:
       - id: qwen3vl8b_instruct_cv_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_instruct_cv_bench_pass64_$ts"
+          task_id="qwen3vl8b_instruct_cv_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -38,12 +41,14 @@ accelerators:
       - id: qwen3vl8b_instruct_chartqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_instruct_chartqa_pass64_$ts"
+          task_id="qwen3vl8b_instruct_chartqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -57,12 +62,14 @@ accelerators:
       - id: qwen3vl8b_instruct_mmmu_pro_vision_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_instruct_mmmu_pro_vision_pass64_$ts"
+          task_id="qwen3vl8b_instruct_mmmu_pro_vision_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="2048" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -76,12 +83,14 @@ accelerators:
       - id: qwen3vl8b_instruct_vstar_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_instruct_vstar_bench_pass64_$ts"
+          task_id="qwen3vl8b_instruct_vstar_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="64" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -95,12 +104,14 @@ accelerators:
       - id: qwen3vl8b_instruct_realworldqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_instruct_realworldqa_pass64_$ts"
+          task_id="qwen3vl8b_instruct_realworldqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -114,12 +125,14 @@ accelerators:
       - id: qwen3vl8b_thinking_cv_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_thinking_cv_bench_pass64_$ts"
+          task_id="qwen3vl8b_thinking_cv_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -133,12 +146,14 @@ accelerators:
       - id: qwen3vl8b_thinking_chartqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_thinking_chartqa_pass64_$ts"
+          task_id="qwen3vl8b_thinking_chartqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -152,12 +167,14 @@ accelerators:
       - id: qwen3vl8b_thinking_mmmu_pro_vision_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_thinking_mmmu_pro_vision_pass64_$ts"
+          task_id="qwen3vl8b_thinking_mmmu_pro_vision_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="2048" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -171,12 +188,14 @@ accelerators:
       - id: qwen3vl8b_thinking_vstar_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_thinking_vstar_bench_pass64_$ts"
+          task_id="qwen3vl8b_thinking_vstar_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="64" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -190,12 +209,14 @@ accelerators:
       - id: qwen3vl8b_thinking_realworldqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="qwen3vl8b_thinking_realworldqa_pass64_$ts"
+          task_id="qwen3vl8b_thinking_realworldqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -209,12 +230,14 @@ accelerators:
       - id: vero_8i_cv_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8i_cv_bench_pass64_$ts"
+          task_id="vero_8i_cv_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -228,12 +251,14 @@ accelerators:
       - id: vero_8i_chartqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8i_chartqa_pass64_$ts"
+          task_id="vero_8i_chartqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -247,12 +272,14 @@ accelerators:
       - id: vero_8i_mmmu_pro_vision_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8i_mmmu_pro_vision_pass64_$ts"
+          task_id="vero_8i_mmmu_pro_vision_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="2048" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -266,12 +293,14 @@ accelerators:
       - id: vero_8i_vstar_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8i_vstar_bench_pass64_$ts"
+          task_id="vero_8i_vstar_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="64" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -285,12 +314,14 @@ accelerators:
       - id: vero_8i_realworldqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8i_realworldqa_pass64_$ts"
+          task_id="vero_8i_realworldqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -304,12 +335,14 @@ accelerators:
       - id: vero_8t_cv_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8t_cv_bench_pass64_$ts"
+          task_id="vero_8t_cv_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -322,12 +355,14 @@ accelerators:
       - id: vero_8t_chartqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8t_chartqa_pass64_$ts"
+          task_id="vero_8t_chartqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -341,12 +376,14 @@ accelerators:
       - id: vero_8t_mmmu_pro_vision_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8t_mmmu_pro_vision_pass64_$ts"
+          task_id="vero_8t_mmmu_pro_vision_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="2048" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -360,12 +397,14 @@ accelerators:
       - id: vero_8t_vstar_bench_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8t_vstar_bench_pass64_$ts"
+          task_id="vero_8t_vstar_bench_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="64" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -379,12 +418,14 @@ accelerators:
       - id: vero_8t_realworldqa_pass64_native
         run: |
           set -euo pipefail
-          ts="$(date -u +%Y%m%dT%H%M%SZ)"
-          run_name="vero_8t_realworldqa_pass64_$ts"
+          task_id="vero_8t_realworldqa_pass64_native"
+          run_name="$task_id"
           env -u IMG_SIZE \
             EVAL_REPO_ROOT="$PWD" \
             REPO_ROOT="$PWD" \
             SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
