@@ -132,6 +132,21 @@ tmux session. It records repaired entries in task history as `stale_cleanup`.
 from `RESUME_TOTAL_SHARDS` in the task `run:` block and represents the total
 number of mini-shards the task must complete. It does not query GCS, so it is a
 cheap total-work indicator rather than a live completed/remaining shard count.
+When a task is running, the `Running Jobs` / `Currently Running` output shows
+the real TPU resource from the job config plus the latest active shard seen in
+the task log for each worker, for example
+`000010@rebecca-pass64-v5p-64_3 w0:1608,w1:1577`.
+
+Use `jobman queue <tasks.yaml> --shard-stats` to query GCS `_SUCCESS` markers
+for resumable unfinished tasks and display live `Shard Progress` and
+`Shards Left` columns. Completed tasks are treated as `total/total` from queue
+state without a GCS query. This flag is intentionally opt-in because listing
+large shard sets, especially MMMU Pro Vision, can take tens of seconds.
+Unfinished shard counts are cached next to the queue config in
+`<tasks>.shard_stats_cache.json`; the default TTL is 300 seconds. Use
+`--shard-stats-ttl SECONDS` to tune freshness, `--shard-stats-ttl -1` to disable
+cache reuse for unfinished tasks, or `--refresh-shard-stats` to force a fresh
+GCS listing for the current command.
 
 ### Job Log Inspection
 

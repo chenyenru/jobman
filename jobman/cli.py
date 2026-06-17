@@ -1,8 +1,11 @@
 # jobman/cli.py
+import atexit
+import json
 import os
 import re
 import click
 import subprocess
+import time
 from pathlib import Path
 from omegaconf import OmegaConf
 
@@ -494,7 +497,10 @@ def storage():
 @click.option("--done", is_flag=True, help="Show all completed tasks (including hidden)")
 @click.option("--validate", "validate_queue", is_flag=True, help="Validate queue YAML and task run blocks")
 @click.option("--repair", is_flag=True, help="Repair queue state by recovering backups and cleaning stale entries")
-def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair):
+@click.option("--shard-stats", is_flag=True, help="Query GCS _SUCCESS markers and show completed/remaining resumable shards")
+@click.option("--shard-stats-ttl", default=300, show_default=True, help="Seconds to reuse cached unfinished shard stats")
+@click.option("--refresh-shard-stats", is_flag=True, help="Ignore cached shard stats and refresh from GCS")
+def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair, shard_stats, shard_stats_ttl, refresh_shard_stats):
     """View or manage task queue status."""
     from tabulate import tabulate
     from jobman.queue import Queue
@@ -625,6 +631,340 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         shard_match = re.search(r'RESUME_TOTAL_SHARDS="?([0-9]+)"?', run)
         return shard_match.group(1) if shard_match else "?"
 
+    job_tpu_cache = {}
+    job_meta_cache = None
+
+    def _job_meta():
+        nonlocal job_meta_cache
+        if job_meta_cache is not None:
+            return job_meta_cache
+        from jobman.jobman import JobMan
+        jm = JobMan()
+        with jm.with_meta_lock() as meta:
+            job_meta_cache = dict(meta)
+        return job_meta_cache
+
+    def _job_tpu_name(job_id):
+        raw_job_id = str(job_id)
+        lookup_job_id = raw_job_id.zfill(6) if raw_job_id.isdigit() else raw_job_id
+        if lookup_job_id in job_tpu_cache:
+            return job_tpu_cache[lookup_job_id]
+
+        meta = _job_meta().get(lookup_job_id, {})
+        config_path = meta.get('config_path') or (Path(meta.get('job_dir', '')) / "config.yaml" if meta.get('job_dir') else None)
+        candidate_paths = []
+        if config_path:
+            candidate_paths.append(Path(config_path))
+        if meta.get('job_dir'):
+            candidate_paths.append(Path(meta['job_dir']) / "config.yaml")
+        candidate_paths.extend((Path(q.config_path).parent.parent / "jobs").glob(f"*/*{lookup_job_id}/config.yaml"))
+        candidate_paths.extend((Path(q.config_path).parent.parent / "jobs").glob(f"*/{lookup_job_id}/config.yaml"))
+        candidate_paths.extend(Path("/home/rebecca/repo/jobman/jobs").glob(f"*/{lookup_job_id}/config.yaml"))
+
+        def _scan_tpu_name(candidate):
+            try:
+                in_tpu_block = False
+                for line in candidate.read_text().splitlines():
+                    if re.match(r"^tpu:\s*$", line):
+                        in_tpu_block = True
+                        continue
+                    if in_tpu_block and re.match(r"^\S", line):
+                        break
+                    match = re.match(r"^\s+name:\s*(.+?)\s*$", line)
+                    if in_tpu_block and match:
+                        return match.group(1).strip("\"'")
+            except Exception:
+                return None
+            return None
+
+        name = meta.get('name', '?')
+        for candidate in candidate_paths:
+            try:
+                if not candidate.exists():
+                    continue
+                cfg = OmegaConf.load(candidate)
+                tpu_name = OmegaConf.select(cfg, "tpu.name")
+                if tpu_name:
+                    name = str(tpu_name)
+                    break
+                scanned_tpu_name = _scan_tpu_name(candidate)
+                if scanned_tpu_name:
+                    name = scanned_tpu_name
+                    break
+            except Exception:
+                scanned_tpu_name = _scan_tpu_name(candidate)
+                if scanned_tpu_name:
+                    name = scanned_tpu_name
+                    break
+                continue
+        job_tpu_cache[lookup_job_id] = name
+        return name
+
+    def _latest_task_log(task_id, job_id):
+        task_log_dir = Path(q.config_path).parent.parent / "jobs" / "tasks" / task_id
+        if not task_log_dir.exists():
+            return None
+        logs = sorted(
+            task_log_dir.glob(f"run_*_job{job_id}_worker_0.log"),
+            key=lambda p: (p.stat().st_mtime, str(p)),
+        )
+        return logs[-1] if logs else None
+
+    def _current_shards_from_log(task_id, job_id):
+        log_path = _latest_task_log(task_id, job_id)
+        if not log_path:
+            return ""
+        active = {}
+        latest = {}
+        for line in _tail_text(log_path, lines=5000):
+            start = re.search(r'\[(?P<host>[^\]]+)\]\s+RESUME SHARD (?P<shard>\d+)/(?P<total>\d+)', line)
+            if start:
+                host = start.group('host')
+                worker_match = re.search(r'-w-(\d+)$', host)
+                worker = f"w{worker_match.group(1)}" if worker_match else host
+                shard = start.group('shard')
+                active[worker] = shard
+                latest[worker] = shard
+                continue
+            done = re.search(r'\[(?P<host>[^\]]+)\]\s+(?:COMPLETE shard-|RESUME SHARD )(?P<shard>\d+)(?:\s|/|$)', line)
+            if done and ("COMPLETE shard-" in line or " exit=" in line):
+                host = done.group('host')
+                worker_match = re.search(r'-w-(\d+)$', host)
+                worker = f"w{worker_match.group(1)}" if worker_match else host
+                shard = done.group('shard')
+                if active.get(worker) == shard:
+                    active.pop(worker, None)
+        current = active or latest
+        if not current:
+            return ""
+        def worker_key(item):
+            worker, _ = item
+            m = re.match(r'w(\d+)$', worker)
+            return (int(m.group(1)) if m else 999, worker)
+        return ",".join(f"{worker}:{shard}" for worker, shard in sorted(current.items(), key=worker_key))
+
+    def _running_job_label(task_id, job_id):
+        tpu_name = _job_tpu_name(job_id)
+        shards = _current_shards_from_log(task_id, job_id)
+        if shards:
+            return f"{job_id}@{tpu_name} {shards}"
+        return f"{job_id}@{tpu_name}"
+
+    def _gcs_output_prefix(task_cfg):
+        run = task_cfg.get('run', '') or ''
+        match = re.search(r'GCS_OUTPUT="([^"]+)"', run)
+        if not match:
+            match = re.search(r"GCS_OUTPUT='([^']+)'", run)
+        if not match:
+            return None
+        prefix = match.group(1)
+        task_id = task_cfg.get('id', '')
+        run_name_match = re.search(r'run_name="([^"]+)"', run)
+        run_name = run_name_match.group(1) if run_name_match else task_id
+        run_name = run_name.replace("$task_id", task_id).replace("${task_id}", task_id)
+        prefix = prefix.replace("$run_name", run_name).replace("${run_name}", run_name)
+        prefix = prefix.replace("$task_id", task_id).replace("${task_id}", task_id)
+        return prefix.rstrip("/")
+
+    shard_stats_cache = {}
+    shard_stats_cache_file = Path(q.config_path).with_suffix(".shard_stats_cache.json")
+    shard_stats_cache_dirty = False
+
+    def _load_persistent_shard_stats_cache():
+        if refresh_shard_stats or not shard_stats_cache_file.exists():
+            return {}
+        try:
+            data = json.loads(shard_stats_cache_file.read_text())
+        except Exception:
+            return {}
+        if data.get("version") != 1:
+            return {}
+        prefixes = data.get("prefixes", {})
+        return prefixes if isinstance(prefixes, dict) else {}
+
+    persistent_shard_stats_cache = _load_persistent_shard_stats_cache()
+
+    def _persistent_shard_stats_get(prefix, total):
+        if refresh_shard_stats:
+            return None
+        entry = persistent_shard_stats_cache.get(prefix)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            count = int(entry["count"])
+            cached_total = int(entry.get("total", total))
+            updated_at = float(entry["updated_at"])
+        except Exception:
+            return None
+        if str(cached_total) != str(total):
+            return None
+        if entry.get("complete") or count >= int(total):
+            return count
+        if shard_stats_ttl < 0:
+            return None
+        if time.time() - updated_at <= shard_stats_ttl:
+            return count
+        return None
+
+    def _persistent_shard_stats_set(prefix, count, total):
+        nonlocal shard_stats_cache_dirty
+        try:
+            count = int(count)
+            total = int(total)
+        except Exception:
+            return
+        persistent_shard_stats_cache[prefix] = {
+            "count": count,
+            "total": total,
+            "updated_at": time.time(),
+            "complete": count >= total,
+        }
+        shard_stats_cache_dirty = True
+
+    def _write_persistent_shard_stats_cache():
+        if not shard_stats_cache_dirty:
+            return
+        payload = {
+            "version": 1,
+            "updated_at": time.time(),
+            "prefixes": persistent_shard_stats_cache,
+        }
+        try:
+            tmp_path = shard_stats_cache_file.with_name(shard_stats_cache_file.name + ".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            tmp_path.replace(shard_stats_cache_file)
+        except Exception:
+            pass
+
+    atexit.register(_write_persistent_shard_stats_cache)
+
+    def _completed_shard_count(task_cfg):
+        prefix = _gcs_output_prefix(task_cfg)
+        if not prefix:
+            return None
+        total = _resume_total_shards(task_cfg)
+        if total in ("-", "?"):
+            return None
+        if prefix in shard_stats_cache:
+            return shard_stats_cache[prefix]
+        cached = _persistent_shard_stats_get(prefix, total)
+        if cached is not None:
+            shard_stats_cache[prefix] = cached
+            return cached
+        url = f"{prefix}/shard-*/_SUCCESS"
+        try:
+            result = subprocess.run(
+                ["gcloud", "storage", "ls", url],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+        except Exception:
+            shard_stats_cache[prefix] = None
+            return None
+        if result.returncode != 0:
+            stderr = result.stderr.lower()
+            if "matched no objects" in stderr or "one or more urls matched no objects" in stderr:
+                shard_stats_cache[prefix] = 0
+                _persistent_shard_stats_set(prefix, 0, total)
+                return 0
+            shard_stats_cache[prefix] = None
+            return None
+        count = sum(1 for line in result.stdout.splitlines() if line.strip().endswith("_SUCCESS"))
+        shard_stats_cache[prefix] = count
+        _persistent_shard_stats_set(prefix, count, total)
+        return count
+
+    def _prefetch_shard_counts(task_cfgs):
+        prefixes = []
+        prefix_totals = {}
+        prefix_tasks = {}
+        for task_cfg in task_cfgs:
+            total = _resume_total_shards(task_cfg)
+            prefix = _gcs_output_prefix(task_cfg)
+            if total not in ("-", "?") and prefix:
+                prefix_totals[prefix] = total
+                prefix_tasks[prefix] = task_cfg
+            if total not in ("-", "?") and prefix and prefix not in shard_stats_cache:
+                cached = _persistent_shard_stats_get(prefix, total)
+                if cached is not None:
+                    shard_stats_cache[prefix] = cached
+                    continue
+                prefixes.append(prefix)
+        prefixes = sorted(set(prefixes))
+        if not prefixes:
+            return
+        if len(prefixes) <= 5:
+            for prefix in prefixes:
+                if prefix not in shard_stats_cache:
+                    _completed_shard_count(prefix_tasks[prefix])
+            return
+        counts = {prefix: 0 for prefix in prefixes}
+        parents = {}
+        for prefix in prefixes:
+            parent = prefix.rsplit("/", 1)[0]
+            parents.setdefault(parent, []).append(prefix)
+        any_successful_listing = False
+        for parent, parent_prefixes in parents.items():
+            url = f"{parent}/*/shard-*/_SUCCESS"
+            try:
+                result = subprocess.run(
+                    ["gcloud", "storage", "ls", url],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=180,
+                )
+            except Exception:
+                for prefix in parent_prefixes:
+                    shard_stats_cache[prefix] = None
+                continue
+            if result.returncode != 0 and not result.stdout.strip():
+                for prefix in parent_prefixes:
+                    shard_stats_cache[prefix] = None
+                continue
+            any_successful_listing = True
+            for line in result.stdout.splitlines():
+                path = line.strip()
+                if not path.endswith("_SUCCESS"):
+                    continue
+                for prefix in parent_prefixes:
+                    if path.startswith(prefix + "/"):
+                        counts[prefix] += 1
+                        break
+        if not any_successful_listing:
+            for prefix in prefixes:
+                shard_stats_cache.setdefault(prefix, None)
+            return
+        shard_stats_cache.update(counts)
+        for prefix, count in counts.items():
+            total = prefix_totals.get(prefix)
+            if total:
+                _persistent_shard_stats_set(prefix, count, total)
+
+    def _shard_progress(task_cfg, task_state=None):
+        total = _resume_total_shards(task_cfg)
+        if total in ("-", "?"):
+            return "-"
+        if task_state and task_state.get('done', False):
+            return f"{total}/{total}"
+        completed = _completed_shard_count(task_cfg)
+        if completed is None:
+            return f"?/{total}"
+        return f"{completed}/{total}"
+
+    def _shards_left(task_cfg, task_state=None):
+        total = _resume_total_shards(task_cfg)
+        if total in ("-", "?"):
+            return "-"
+        if task_state and task_state.get('done', False):
+            return "0"
+        completed = _completed_shard_count(task_cfg)
+        if completed is None:
+            return "?"
+        return str(max(int(total) - completed, 0))
+
     if validate_queue:
         _validate_queue()
         return
@@ -634,6 +974,16 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         return
 
     _repair_queue_state(verbose=False)
+    if shard_stats and not task:
+        with q._with_state_lock() as state:
+            tasks_state = state.get('tasks', {})
+            unfinished_tasks = [
+                task_cfg
+                for task_cfg in q.all_tasks.values()
+                if not tasks_state.get(task_cfg.get('id'), {}).get('done', False)
+            ]
+        _prefetch_shard_counts(unfinished_tasks)
+        _write_persistent_shard_stats_cache()
 
     if cleanup:
         # Find jobs that are actually running (have active tmux sessions AND exist in metadata)
@@ -714,20 +1064,28 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     fail_count = task_state.get('fail_count', 0)
                     hidden_marker = "(H)" if is_hidden else ""
 
-                    rows.append([
+                    row = [
                         f"{task_id} {hidden_marker}".strip(),
                         accel,
                         status,
                         _resume_total_shards(task),
-                        job_id,
-                        run_count,
-                        fail_count if fail_count > 0 else "-",
-                        ended[:19] if ended != "?" else "?"  # Trim timestamp
+                    ]
+                    if shard_stats:
+                        row.extend([_shard_progress(task, task_state), _shards_left(task, task_state)])
+                    row.extend([
+                            job_id,
+                            run_count,
+                            fail_count if fail_count > 0 else "-",
+                            ended[:19] if ended != "?" else "?"  # Trim timestamp
                     ])
+                    rows.append(row)
 
             if rows:
                 print(f"\n=== Completed Tasks ({len(rows)} total) ===\n")
-                headers = ["Task ID", "Accelerator", "Status", "Total Shards", "Last Job", "Runs", "Fails", "Completed At"]
+                headers = ["Task ID", "Accelerator", "Status", "Total Shards"]
+                if shard_stats:
+                    headers.extend(["Shard Progress", "Shards Left"])
+                headers.extend(["Last Job", "Runs", "Fails", "Completed At"])
                 print(tabulate(rows, headers=headers, tablefmt="github"))
             else:
                 print("\nNo completed tasks found.")
@@ -794,6 +1152,9 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         print(f"  Workdir: {task_config.get('workdir', 'N/A')}")
         print(f"  Run: {task_config.get('run', 'N/A')}")
         print(f"  Total Shards: {_resume_total_shards(task_config)}")
+        if shard_stats:
+            print(f"  Shard Progress: {_shard_progress(task_config)}")
+            print(f"  Shards Left: {_shards_left(task_config)}")
         print(f"  Max Jobs: {task_config.get('max_jobs', 1)}")
         print(f"  Max Retries: {task_config.get('max_retries') or q.max_retries}")
         depends_on = task_config.get('depends_on')
@@ -836,7 +1197,8 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
             if running:
                 print(f"\nCurrently Running:")
                 for r in running:
-                    print(f"  - Job: {r.get('job_id', '?')}, Started: {r.get('started_at', '?')}")
+                    job_id = r.get('job_id', '?')
+                    print(f"  - {_running_job_label(task, job_id)}, Started: {r.get('started_at') or r.get('started') or '?'}")
 
             history = task_state.get('history', [])
             if history:
@@ -1016,16 +1378,23 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     # RUNNING, FAILED, RETRY, PRIORITY always show
 
                 if show_task:
-                    running_jobs_str = ", ".join(r.get('job_id', '?') for r in running) if running else "-"
+                    running_jobs_str = "; ".join(
+                        _running_job_label(task_id, r.get('job_id', '?')) for r in running
+                    ) if running else "-"
                     fails_str = str(fail_count) if fail_count > 0 else "-"
-                    rows.append([
+                    row = [
                         task_id,
                         status,
                         running_jobs_str,
                         _resume_total_shards(task),
+                    ]
+                    if shard_stats:
+                        row.extend([_shard_progress(task, task_state), _shards_left(task, task_state)])
+                    row.extend([
                         run_count,
                         fails_str
                     ])
+                    rows.append(row)
 
             # Also check for jobs running tasks that were removed from config
             # (tasks in state but not in current config)
@@ -1057,7 +1426,10 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     print(f"Stopped: {' '.join(stopped_ids)} ({len(stopped_ids)})")
                 print(f"Tasks: {done_count} done, {running_count} running, {pending_count} pending, {waiting_count} waiting ({total_tasks} total)")
                 if rows:
-                    headers = ["Task ID", "Status", "Running Jobs", "Total Shards", "Runs", "Fails"]
+                    headers = ["Task ID", "Status", "Running Jobs", "Total Shards"]
+                    if shard_stats:
+                        headers.extend(["Shard Progress", "Shards Left"])
+                    headers.extend(["Runs", "Fails"])
                     print(tabulate(rows, headers=headers, tablefmt="github"))
                 if hidden_done > 0 or hidden_pending > 0 or hidden_waiting > 0:
                     hidden_parts = []
