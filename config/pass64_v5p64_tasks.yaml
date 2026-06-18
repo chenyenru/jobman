@@ -38,6 +38,27 @@ accelerators:
             MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
             bash examples/eval_qwen3vl_tpu.sh
 
+      - id: qwen3vl8b_instruct_cv_bench_shuffled_pass64_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_instruct_cv_bench_shuffled_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="cv_bench_qwen3_zs_shuffled_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
       - id: qwen3vl8b_instruct_chartqa_pass64_native
         run: |
           set -euo pipefail
@@ -137,6 +158,27 @@ accelerators:
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
             TASKS="cv_bench_qwen3_thinking_zs_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_THINKING_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_thinking_cv_bench_shuffled_pass64_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_thinking_cv_bench_shuffled_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="cv_bench_qwen3_thinking_zs_shuffled_pass@64" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
             GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
@@ -248,6 +290,27 @@ accelerators:
             MODEL_PATH="$VERO_8I_MODEL" \
             bash examples/eval_qwen3vl_tpu.sh
 
+      - id: vero_8i_cv_bench_shuffled_pass64_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8i_cv_bench_shuffled_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="cv_bench_reasoning_shuffled_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8I_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
       - id: vero_8i_chartqa_pass64_native
         run: |
           set -euo pipefail
@@ -352,6 +415,28 @@ accelerators:
             GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
             MODEL_PATH="$VERO_8T_MODEL" \
             bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8t_cv_bench_shuffled_pass64_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8t_cv_bench_shuffled_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="cv_bench_reasoning_samplingq3_shuffled_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8T_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
       - id: vero_8t_chartqa_pass64_native
         run: |
           set -euo pipefail
