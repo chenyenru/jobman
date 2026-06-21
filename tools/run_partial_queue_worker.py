@@ -47,6 +47,8 @@ def worker_environment(args) -> dict:
             "ZONE": args.zone,
             "NUM_HOSTS": str(args.num_hosts),
             "TP": "4",
+            "BATCH": "1",
+            "MAX_NUM_SEQS": "1",
             "CHIPS_PER_PROCESS_BOUNDS": "2,2,1",
             "VENV": "/home/rebecca/.venvs/qwen3vl-grpo-vllm",
             "VENV_PYTHON": "/home/rebecca/.venvs/qwen3vl-grpo-vllm/bin/python",
