@@ -936,3 +936,6 @@ accelerators:
             GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
             MODEL_PATH="$VERO_8T_MODEL" \
             bash examples/eval_qwen3vl_tpu.sh
+
+  v5p-32:
+    tasks: *pass64_tasks

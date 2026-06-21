@@ -88,6 +88,36 @@ accelerators:
             self.assertTrue(state["tasks"]["task_a"]["done"])
             self.assertEqual(state["tasks"]["task_a"]["fail_count"], 2)
 
+    def test_same_task_can_be_shared_across_accelerators(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "tasks.yaml"
+            config_path.write_text(
+                """
+repos:
+  eval: https://example.invalid/eval.git
+defaults:
+  zone: us-central1-a
+  max_jobs: 1
+accelerators:
+  v5p-32:
+    tasks: &tasks
+      - id: task_a
+        repo: eval
+        run: echo hello
+  v5p-128:
+    tasks: *tasks
+""".lstrip()
+            )
+            q = Queue(config_path, self.logger)
+
+            claimed = q.find_and_claim_task("v5p-32", "000001", zone="us-central1-a")
+            self.assertEqual(claimed["id"], "task_a")
+            self.assertIsNone(q.find_and_claim_task("v5p-128", "000002", zone="us-central1-a"))
+
+            q.release_task("task_a", "000001", status="interrupted")
+            claimed = q.find_and_claim_task("v5p-128", "000002", zone="us-central1-a")
+            self.assertEqual(claimed["id"], "task_a")
+
 
 if __name__ == "__main__":
     unittest.main()

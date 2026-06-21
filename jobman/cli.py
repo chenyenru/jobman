@@ -537,7 +537,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
     def _validate_queue():
         errors = []
         warnings = []
-        seen = set()
+        seen = {}
         expected_shards = {
             'mmmu_pro_vision': '2048',
             'cv_bench': '128',
@@ -552,8 +552,17 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     errors.append(f"{accel}: task missing id")
                     continue
                 if task_id in seen:
-                    errors.append(f"duplicate task id: {task_id}")
-                seen.add(task_id)
+                    previous_accel, previous_task = seen[task_id]
+                    shared_keys = ('run', 'repo', 'branch', 'workdir', 'max_jobs', 'max_retries', 'depends_on')
+                    if any(task_cfg.get(key) != previous_task.get(key) for key in shared_keys):
+                        errors.append(
+                            f"duplicate task id with conflicting config: {task_id} "
+                            f"({previous_accel}, {accel})"
+                        )
+                    else:
+                        warnings.append(f"{task_id}: shared by {previous_accel} and {accel}")
+                else:
+                    seen[task_id] = (accel, task_cfg)
                 run = task_cfg.get('run', '') or ''
                 if '${' in run:
                     errors.append(f"{task_id}: run block contains OmegaConf-style '${{...}}' interpolation")
