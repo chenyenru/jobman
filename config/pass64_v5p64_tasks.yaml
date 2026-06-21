@@ -1,4 +1,4 @@
-# Pass@64 eval queue for v5p spot workers.
+# Pass@64 eval queue for v5p-128 spot workers.
 # One task = one model/benchmark run. With RESUME_SHARDED=1, the launcher
 # uploads each completed logical shard to GCS immediately and writes _SUCCESS
 # last; retries skip GCS-complete shards before the final merge/check stage.
@@ -15,7 +15,7 @@ defaults:
   max_retries: 100
 
 accelerators:
-  v5p-64:
+  v5p-128:
     tasks: &pass64_tasks
       - id: qwen3vl8b_instruct_cv_bench_pass64_native
         run: |
@@ -521,8 +521,418 @@ accelerators:
             MODEL_PATH="$VERO_8T_MODEL" \
             bash examples/eval_qwen3vl_tpu.sh
 
-  v5p-32:
-    tasks: *pass64_tasks
+      - id: qwen3vl8b_instruct_countqa_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_instruct_countqa_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_qwen3vl_zs" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
 
-  v5p-128:
-    tasks: *pass64_tasks
+      - id: qwen3vl8b_thinking_countqa_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_thinking_countqa_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_qwen3vl_thinking_zs" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_THINKING_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8i_countqa_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8i_countqa_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_reasoning" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8I_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8t_countqa_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8t_countqa_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_reasoning_samplingq3" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8T_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_instruct_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_instruct_screenspotpro_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_qwen3vl_zs" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_thinking_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_thinking_screenspotpro_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_qwen3vl_thinking_zs" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_THINKING_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8i_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8i_screenspotpro_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_reasoning" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8I_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8t_screenspotpro_pass1_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="128" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_reasoning_samplingq3" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8T_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_instruct_countqa_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_instruct_countqa_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_qwen3vl_zs_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_thinking_countqa_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_thinking_countqa_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_qwen3vl_thinking_zs_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_THINKING_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8i_countqa_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8i_countqa_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_reasoning_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8I_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8t_countqa_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8t_countqa_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            TASKS="countqa_reasoning_samplingq3_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8T_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_instruct_screenspotpro_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_instruct_screenspotpro_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_qwen3vl_zs_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_INSTRUCT_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: qwen3vl8b_thinking_screenspotpro_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="qwen3vl8b_thinking_screenspotpro_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_qwen3vl_thinking_zs_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$QWEN_THINKING_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8i_screenspotpro_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8i_screenspotpro_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_reasoning_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8I_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
+
+      - id: vero_8t_screenspotpro_pass64_native
+        depends_on:
+          - qwen3vl8b_instruct_countqa_pass1_native
+          - qwen3vl8b_thinking_countqa_pass1_native
+          - vero_8i_countqa_pass1_native
+          - vero_8t_countqa_pass1_native
+          - qwen3vl8b_instruct_screenspotpro_pass1_native
+          - qwen3vl8b_thinking_screenspotpro_pass1_native
+          - vero_8i_screenspotpro_pass1_native
+          - vero_8t_screenspotpro_pass1_native
+        run: |
+          set -euo pipefail
+          task_id="vero_8t_screenspotpro_pass64_native"
+          run_name="$task_id"
+          env -u IMG_SIZE \
+            EVAL_REPO_ROOT="$PWD" \
+            REPO_ROOT="$PWD" \
+            SHARDED=1 \
+            RESUME_SHARDED=1 \
+            RESUME_TOTAL_SHARDS="256" \
+            NUM_HOSTS="$NUM_HOSTS" \
+            TP="$TP" \
+            CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
+            TASKS="screenspotpro_point_in_box_reasoning_samplingq3_pass@64" \
+            RUN_NAME="$run_name" \
+            LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$run_name" \
+            MODEL_PATH="$VERO_8T_MODEL" \
+            bash examples/eval_qwen3vl_tpu.sh
