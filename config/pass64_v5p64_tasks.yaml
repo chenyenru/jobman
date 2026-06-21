@@ -90,7 +90,7 @@ accelerators:
             REPO_ROOT="$PWD" \
             SHARDED=1 \
             RESUME_SHARDED=1 \
-            RESUME_TOTAL_SHARDS="2048" \
+            RESUME_TOTAL_SHARDS="1730" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -216,7 +216,7 @@ accelerators:
             REPO_ROOT="$PWD" \
             SHARDED=1 \
             RESUME_SHARDED=1 \
-            RESUME_TOTAL_SHARDS="2048" \
+            RESUME_TOTAL_SHARDS="1730" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -342,7 +342,7 @@ accelerators:
             REPO_ROOT="$PWD" \
             SHARDED=1 \
             RESUME_SHARDED=1 \
-            RESUME_TOTAL_SHARDS="2048" \
+            RESUME_TOTAL_SHARDS="1730" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -468,7 +468,7 @@ accelerators:
             REPO_ROOT="$PWD" \
             SHARDED=1 \
             RESUME_SHARDED=1 \
-            RESUME_TOTAL_SHARDS="2048" \
+            RESUME_TOTAL_SHARDS="1730" \
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
@@ -535,6 +535,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_qwen3vl_zs" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -556,6 +557,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_qwen3vl_thinking_zs" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -577,6 +579,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_reasoning" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -598,6 +601,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_reasoning_samplingq3" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -619,6 +623,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_qwen3vl_zs" \
             RUN_NAME="$run_name" \
@@ -641,6 +646,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_qwen3vl_thinking_zs" \
             RUN_NAME="$run_name" \
@@ -663,6 +669,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_reasoning" \
             RUN_NAME="$run_name" \
@@ -685,6 +692,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_reasoning_samplingq3" \
             RUN_NAME="$run_name" \
@@ -716,6 +724,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_qwen3vl_zs_pass@64" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -746,6 +755,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_qwen3vl_thinking_zs_pass@64" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -776,6 +786,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_reasoning_pass@64" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -806,6 +817,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             TASKS="countqa_reasoning_samplingq3_pass@64" \
             RUN_NAME="$run_name" \
             LOCAL_OUTPUT="/home/rebecca/lmms_eval/$run_name" \
@@ -836,6 +848,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_qwen3vl_zs_pass@64" \
             RUN_NAME="$run_name" \
@@ -867,6 +880,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_qwen3vl_thinking_zs_pass@64" \
             RUN_NAME="$run_name" \
@@ -898,6 +912,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_reasoning_pass@64" \
             RUN_NAME="$run_name" \
@@ -929,6 +944,7 @@ accelerators:
             NUM_HOSTS="$NUM_HOSTS" \
             TP="$TP" \
             CHIPS_PER_PROCESS_BOUNDS="$CHIPS_PER_PROCESS_BOUNDS" \
+            MAX_NUM_SEQS="1" \
             SCREENSPOTPRO_ROOT="/home/rebecca/bucket/screenspotpro" \
             TASKS="screenspotpro_point_in_box_reasoning_samplingq3_pass@64" \
             RUN_NAME="$run_name" \

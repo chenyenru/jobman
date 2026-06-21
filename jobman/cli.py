@@ -539,7 +539,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         warnings = []
         seen = {}
         expected_shards = {
-            'mmmu_pro_vision': '2048',
+            'mmmu_pro_vision': '1730',
             'cv_bench': '128',
             'chartqa': '256',
             'realworldqa': '256',
