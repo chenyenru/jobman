@@ -609,6 +609,8 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 running = task_state.get('running', [])
                 stale = []
                 for entry in running:
+                    if entry.get('external', False):
+                        continue
                     job_id = entry.get('job_id')
                     if job_id not in running_job_ids or job_id not in known_job_ids:
                         stale.append(entry)
@@ -1013,6 +1015,8 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 running = task_state.get('running', [])
                 stale = []
                 for r in running:
+                    if r.get('external', False):
+                        continue
                     job_id = r.get('job_id')
                     # Stale if: job not running OR job not in metadata (deleted)
                     if job_id not in running_job_ids or job_id not in known_job_ids:

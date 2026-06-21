@@ -166,7 +166,10 @@ class Queue:
             if valid_job_ids is not None:
                 for tid, tstate in tasks_state.items():
                     running = tstate.get('running', [])
-                    stale = [r for r in running if r.get('job_id') not in valid_job_ids]
+                    stale = [
+                        r for r in running
+                        if r.get('job_id') not in valid_job_ids and not r.get('external', False)
+                    ]
                     for entry in stale:
                         running.remove(entry)
                         history = tstate.setdefault('history', [])

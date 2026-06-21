@@ -118,6 +118,24 @@ accelerators:
             claimed = q.find_and_claim_task("v5p-128", "000002", zone="us-central1-a")
             self.assertEqual(claimed["id"], "task_a")
 
+    def test_external_claim_is_not_cleaned_as_stale(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "tasks.yaml"
+            self._write_config(config_path)
+            q = Queue(config_path, self.logger)
+            q.find_and_claim_task("v5p-64", "local-helper", zone="us-central1-a")
+            with q._with_state_lock() as state:
+                state["tasks"]["task_a"]["running"][0]["external"] = True
+
+            self.assertIsNone(
+                q.find_and_claim_task(
+                    "v5p-64",
+                    "000002",
+                    zone="us-central1-a",
+                    valid_job_ids={"000002"},
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
