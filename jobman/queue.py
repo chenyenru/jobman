@@ -139,7 +139,7 @@ class Queue:
                         return task_id
         return None
 
-    def find_and_claim_task(self, accelerator, job_id, zone=None, valid_job_ids=None):
+    def find_and_claim_task(self, accelerator, job_id, zone=None, valid_job_ids=None, exclude_task_ids=None):
         """
         Find the next available task for the given accelerator/zone and claim it.
         Priority tasks are checked first.
@@ -150,10 +150,12 @@ class Queue:
             zone: TPU zone for strict zone matching
             valid_job_ids: Set of job IDs that are actually running. If provided,
                           running entries for jobs not in this set are ignored.
+            exclude_task_ids: Task IDs this caller should skip while claiming.
 
         Returns the task dict or None if no task available.
         """
         tasks = self.get_tasks_for_accelerator(accelerator, zone)
+        exclude_task_ids = set(exclude_task_ids or ())
         if not tasks:
             self.logger.warning(f"No tasks defined for accelerator '{accelerator}'" +
                               (f" zone '{zone}'" if zone else ""))
@@ -185,6 +187,8 @@ class Queue:
             # First pass: check priority tasks
             for task in tasks:
                 task_id = task['id']
+                if task_id in exclude_task_ids:
+                    continue
                 task_state = tasks_state.get(task_id, {})
                 if task_state.get('priority') and not task_state.get('done', False):
                     # Found priority task - try to claim it
@@ -197,6 +201,8 @@ class Queue:
             # Second pass: normal order
             for task in tasks:
                 task_id = task['id']
+                if task_id in exclude_task_ids:
+                    continue
                 task_state = tasks_state.setdefault(task_id, {
                     'done': False,
                     'running': [],

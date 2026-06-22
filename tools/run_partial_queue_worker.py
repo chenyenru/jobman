@@ -82,16 +82,27 @@ def main() -> None:
     logger = logging.getLogger("partial-queue-worker")
     queue = Queue(args.queue_config, logger)
     env = worker_environment(args)
+    attempted_task_ids = set()
 
     for _ in range(args.max_tasks):
-        task = queue.find_and_claim_task("v5p-32", args.job_id, zone=args.zone)
+        task = queue.find_and_claim_task(
+            "v5p-32",
+            args.job_id,
+            zone=args.zone,
+            exclude_task_ids=attempted_task_ids,
+        )
         if task is None:
             logger.info("No claimable v5p-32 task remains")
             return
         task_id = task["id"]
+        attempted_task_ids.add(task_id)
         mark_external(queue, task_id, args.job_id)
         before = completed_prefix_shards(task_id, args.shard_stop)
         logger.info("Claimed %s; completed prefix before run: %d/%d", task_id, before, args.shard_stop)
+        if before >= args.shard_stop:
+            logger.info("Skipping %s because its bounded shard prefix is already complete", task_id)
+            queue.release_task(task_id, args.job_id, status="interrupted")
+            continue
 
         released = False
         try:
@@ -113,7 +124,8 @@ def main() -> None:
             if after < args.shard_stop:
                 queue.release_task(task_id, args.job_id, status="failed")
                 released = True
-                raise SystemExit(f"{task_id} stopped before completing its bounded shard prefix")
+                logger.warning("%s stopped before completing its bounded shard prefix", task_id)
+                continue
             queue.release_task(task_id, args.job_id, status="interrupted")
             released = True
         except BaseException:

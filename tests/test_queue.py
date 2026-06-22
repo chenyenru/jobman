@@ -136,6 +136,38 @@ accelerators:
                 )
             )
 
+    def test_claim_can_exclude_tasks_already_attempted_by_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "tasks.yaml"
+            config_path.write_text(
+                """
+repos:
+  eval: https://example.invalid/eval.git
+defaults:
+  zone: us-central1-a
+  max_jobs: 1
+accelerators:
+  v5p-32:
+    tasks:
+      - id: task_a
+        repo: eval
+        run: echo a
+      - id: task_b
+        repo: eval
+        run: echo b
+""".lstrip()
+            )
+            q = Queue(config_path, self.logger)
+
+            task = q.find_and_claim_task(
+                "v5p-32",
+                "local-helper",
+                zone="us-central1-a",
+                exclude_task_ids={"task_a"},
+            )
+
+            self.assertEqual(task["id"], "task_b")
+
 
 if __name__ == "__main__":
     unittest.main()
