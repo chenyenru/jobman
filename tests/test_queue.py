@@ -8,7 +8,7 @@ from pathlib import Path
 from omegaconf import OmegaConf
 from click.testing import CliRunner
 
-from jobman.cli import cli
+from jobman.cli import _format_responsive_table, _format_worker_summary, cli
 from jobman.queue import Queue
 
 
@@ -193,6 +193,25 @@ accelerators:
             self.assertNotIn("DONE (failed)", default_result.output)
             self.assertEqual(checked_result.exit_code, 0, checked_result.output)
             self.assertIn("Status: DONE (failed)", checked_result.output)
+
+            queue_result = runner.invoke(cli, ["queue", str(config_path)])
+            done_result = runner.invoke(cli, ["queue", str(config_path), "--done"])
+            self.assertIn("Completed: 1 hidden (use --done to view)", queue_result.output)
+            self.assertIn("task_a", done_result.output)
+
+    def test_queue_table_adapts_to_terminal_width(self):
+        headers = ["Task ID", "Status", "Running Jobs", "Total Shards", "Runs", "Fails"]
+        rows = [["a_very_long_task_identifier_that_must_wrap_cleanly", "RUNNING (1/1)", "000001", "128", "2", "-"]]
+
+        narrow = _format_responsive_table(rows, headers, width=48)
+        medium = _format_responsive_table(rows, headers, width=100)
+        wide = _format_responsive_table(rows, headers, width=160)
+        workers = _format_worker_summary([("working", ["000001"]), ("idle", []), ("stopped", ["000002"])], width=48)
+
+        self.assertTrue(all(len(line) <= 48 for line in narrow.splitlines()))
+        self.assertTrue(all(len(line) <= 100 for line in medium.splitlines()))
+        self.assertIn("Running Jobs", wide)
+        self.assertIn("Workers: working 1 | idle 0 | stopped 1", workers)
 
 
 if __name__ == "__main__":

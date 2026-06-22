@@ -3,8 +3,10 @@ import atexit
 import json
 import os
 import re
+import shutil
 import click
 import subprocess
+import textwrap
 import time
 from pathlib import Path
 from omegaconf import OmegaConf
@@ -14,6 +16,114 @@ from jobman.jobman import JobMan
 from jobman.utils import setup_logger
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
+
+
+def _terminal_width():
+    return max(40, shutil.get_terminal_size(fallback=(120, 24)).columns)
+
+
+def _wrap_output_line(text, width=None, subsequent_indent="  "):
+    return textwrap.fill(
+        text,
+        width=width or _terminal_width(),
+        subsequent_indent=subsequent_indent,
+        break_long_words=True,
+        break_on_hyphens=False,
+    )
+
+
+def _format_responsive_table(rows, headers, width=None):
+    """Render queue rows without overflowing narrow terminals."""
+    from tabulate import tabulate
+
+    if not rows:
+        return ""
+    width = width or _terminal_width()
+    records = [dict(zip(headers, row)) for row in rows]
+
+    if width >= 132:
+        return tabulate(rows, headers=headers, tablefmt="simple", disable_numparse=True)
+
+    if width >= 88:
+        preferred = ["Task ID", "Status"]
+        if any(record.get("Running Jobs", "-") != "-" for record in records):
+            preferred.append("Running Jobs")
+        preferred.append("Shard Progress" if "Shard Progress" in headers else "Total Shards")
+        preferred.extend(header for header in ("Shards Left", "Runs", "Fails") if header in headers)
+        compact_headers = {
+            "Task ID": "Task",
+            "Running Jobs": "Jobs",
+            "Total Shards": "Shards",
+            "Shard Progress": "Progress",
+            "Shards Left": "Left",
+        }
+        compact_rows = [[record.get(header, "-") for header in preferred] for record in records]
+        fixed_width = sum(max(len(compact_headers.get(header, header)), 8) + 2 for header in preferred[1:])
+        task_width = max(24, width - fixed_width)
+        max_widths = [task_width] + [18 if header == "Running Jobs" else 15 if header == "Status" else 12 for header in preferred[1:]]
+        return tabulate(
+            compact_rows,
+            headers=[compact_headers.get(header, header) for header in preferred],
+            tablefmt="simple",
+            disable_numparse=True,
+            maxcolwidths=max_widths,
+            break_long_words=True,
+            break_on_hyphens=False,
+        )
+
+    lines = []
+    for record in records:
+        status = str(record.get("Status", "?"))
+        task_width = max(12, width - len(status) - 3)
+        task_lines = textwrap.wrap(
+            str(record.get("Task ID", "?")),
+            width=task_width,
+            break_long_words=True,
+            break_on_hyphens=False,
+        ) or ["?"]
+        lines.append(f"[{status}] {task_lines[0]}")
+        lines.extend(f"  {part}" for part in task_lines[1:])
+        details = []
+        for header in ("Running Jobs", "Shard Progress", "Total Shards", "Shards Left", "Runs", "Fails"):
+            value = record.get(header)
+            if value not in (None, "", "-"):
+                label = {
+                    "Running Jobs": "jobs",
+                    "Shard Progress": "progress",
+                    "Total Shards": "shards",
+                    "Shards Left": "left",
+                }.get(header, header.lower())
+                details.append(f"{label} {value}")
+        if details:
+            detail_text = " | ".join(details)
+            lines.extend(
+                f"  {part}"
+                for part in textwrap.wrap(
+                    detail_text,
+                    width=max(20, width - 2),
+                    break_long_words=True,
+                    break_on_hyphens=False,
+                )
+            )
+    return "\n".join(lines)
+
+
+def _format_worker_summary(groups, width=None):
+    width = width or _terminal_width()
+    counts = " | ".join(f"{label} {len(ids)}" for label, ids in groups if ids or label in ("working", "idle"))
+    lines = [f"Workers: {counts}"]
+    for label, ids in groups:
+        if ids:
+            lines.extend(
+                textwrap.wrap(
+                    f"  {label}: {' '.join(ids)}",
+                    width=width,
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    return "\n".join(lines)
 
 
 class HelpAliasesGroup(click.Group):
@@ -508,7 +618,6 @@ def storage():
 )
 def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair, shard_stats, shard_stats_ttl, refresh_shard_stats, skip_done_check):
     """View or manage task queue status."""
-    from tabulate import tabulate
     from jobman.queue import Queue
 
     if not Path(config_path).exists():
@@ -1053,14 +1162,17 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
 
     if done:
         # Show all completed tasks (including hidden ones)
-        from tabulate import tabulate
         with q._with_state_lock() as state:
             tasks_state = state.get('tasks', {})
 
             rows = []
+            seen_task_ids = set()
             for accel, tasks in q.tasks_by_accelerator.items():
                 for task in tasks:
                     task_id = task['id']
+                    if task_id in seen_task_ids:
+                        continue
+                    seen_task_ids.add(task_id)
                     is_hidden = task.get('hide', False)
                     task_state = tasks_state.get(task_id, {})
 
@@ -1105,7 +1217,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 if shard_stats:
                     headers.extend(["Shard Progress", "Shards Left"])
                 headers.extend(["Last Job", "Runs", "Fails", "Completed At"])
-                print(tabulate(rows, headers=headers, tablefmt="github"))
+                print(_format_responsive_table(rows, headers))
             else:
                 print("\nNo completed tasks found.")
         return
@@ -1301,6 +1413,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
     # Display queue status grouped by accelerator
     with q._with_state_lock() as state:
         tasks_state = state.get('tasks', {})
+        rendered_task_lists = {}
 
         for accel, tasks in q.tasks_by_accelerator.items():
             rows = []
@@ -1311,9 +1424,9 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
             pending_count = 0
             waiting_count = 0
             failed_count = 0
-            hidden_done = 0
             hidden_pending = 0
             hidden_waiting = 0
+            completed_hidden = 0
             active_jobs = set()  # Unique job IDs currently running tasks
 
             for task in tasks:
@@ -1325,7 +1438,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 done = task_state.get('done', False)
                 # Filter stale entries: only show jobs that are actually running
                 running = [r for r in task_state.get('running', [])
-                          if r.get('job_id') in running_jobs]
+                          if r.get('external', False) or r.get('job_id') in running_jobs]
                 run_count = task_state.get('run_count', 0)
                 fail_count = task_state.get('fail_count', 0)
 
@@ -1387,11 +1500,11 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 # Decide whether to show this task
                 # Hidden tasks only show if RUNNING or FAILED
                 show_task = True
-                if is_hidden:
-                    if status == "DONE" or status == "INTERRUPTED":
-                        show_task = False
-                        hidden_done += 1
-                    elif status == "WAITING":
+                if done:
+                    show_task = False
+                    completed_hidden += 1
+                elif is_hidden:
+                    if status == "WAITING":
                         show_task = False
                         hidden_waiting += 1
                     elif status == "PENDING":
@@ -1423,11 +1536,14 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
             for task_id, task_state in tasks_state.items():
                 if task_id not in q.all_tasks:  # Task removed from config
                     running = [r for r in task_state.get('running', [])
-                              if r.get('job_id') in running_jobs]
+                              if r.get('external', False) or r.get('job_id') in running_jobs]
                     for r in running:
                         active_jobs.add(r.get('job_id', '?'))
 
-            if rows or hidden_done > 0 or hidden_pending > 0 or hidden_waiting > 0:
+            if rows or completed_hidden > 0 or hidden_pending > 0 or hidden_waiting > 0:
+                task_signature = tuple(task['id'] for task in tasks)
+                shared_with = rendered_task_lists.get(task_signature)
+                rendered_task_lists.setdefault(task_signature, accel)
                 print(f"\n=== {accel} ===")
                 machine_ids = set(tpu_machines_by_accel.get(accel, []))
                 accel_running = running_jobs & machine_ids
@@ -1440,23 +1556,34 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 waiting_tpu_ids = sorted(accel_queueing)
                 # Stopped = no tmux session (job was stopped but may still be in metadata)
                 stopped_ids = sorted(machine_ids - accel_running - accel_queueing)
-                print(f"Working: {' '.join(working_ids) if working_ids else 'none'} ({len(working_ids)})")
-                print(f"Idle: {' '.join(idle_ids) if idle_ids else 'none'} ({len(idle_ids)})")
-                if waiting_tpu_ids:
-                    print(f"Waiting for TPU: {' '.join(waiting_tpu_ids)} ({len(waiting_tpu_ids)})")
-                if stopped_ids:
-                    print(f"Stopped: {' '.join(stopped_ids)} ({len(stopped_ids)})")
-                print(f"Tasks: {done_count} done, {running_count} running, {pending_count} pending, {waiting_count} waiting ({total_tasks} total)")
-                if rows:
+                print(
+                    _format_worker_summary(
+                        [
+                            ("working", working_ids),
+                            ("idle", idle_ids),
+                            ("waiting", waiting_tpu_ids),
+                            ("stopped", stopped_ids),
+                        ]
+                    )
+                )
+                print(
+                    _wrap_output_line(
+                        f"Tasks: {done_count} done | {running_count} running | {pending_count} pending | "
+                        f"{waiting_count} waiting | {total_tasks} total"
+                    )
+                )
+                if rows and not shared_with:
                     headers = ["Task ID", "Status", "Running Jobs", "Total Shards"]
                     if shard_stats:
                         headers.extend(["Shard Progress", "Shards Left"])
                     headers.extend(["Runs", "Fails"])
-                    print(tabulate(rows, headers=headers, tablefmt="github"))
-                if hidden_done > 0 or hidden_pending > 0 or hidden_waiting > 0:
+                    print(_format_responsive_table(rows, headers))
+                elif shared_with:
+                    print(_wrap_output_line(f"Task list shared with {shared_with}; see that section above."))
+                if completed_hidden and not shared_with:
+                    print(f"Completed: {completed_hidden} hidden (use --done to view)")
+                if hidden_pending > 0 or hidden_waiting > 0:
                     hidden_parts = []
-                    if hidden_done > 0:
-                        hidden_parts.append(f"{hidden_done} done")
                     if hidden_pending > 0:
                         hidden_parts.append(f"{hidden_pending} pending")
                     if hidden_waiting > 0:
@@ -1468,7 +1595,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         for task_id, task_state in tasks_state.items():
             if task_id not in q.all_tasks:
                 running = [r for r in task_state.get('running', [])
-                          if r.get('job_id') in running_jobs]
+                          if r.get('external', False) or r.get('job_id') in running_jobs]
                 if running:
                     job_ids = [r.get('job_id', '?') for r in running]
                     removed_running_tasks.append((task_id, job_ids))
@@ -1478,7 +1605,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                 print(f"  {task_id}: {' '.join(job_ids)}")
 
     # Show state file location
-    print(f"\nState file: {q.state_path}")
+    print("\n" + _wrap_output_line(f"State file: {q.state_path}"))
     
 @cli.command(name="ssh")
 @click.argument("job_id")
