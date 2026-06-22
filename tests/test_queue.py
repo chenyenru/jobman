@@ -6,7 +6,9 @@ import unittest
 from pathlib import Path
 
 from omegaconf import OmegaConf
+from click.testing import CliRunner
 
+from jobman.cli import cli
 from jobman.queue import Queue
 
 
@@ -167,6 +169,30 @@ accelerators:
             )
 
             self.assertEqual(task["id"], "task_b")
+
+    def test_queue_trusts_done_by_default_and_can_recheck(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "tasks.yaml"
+            self._write_config(config_path)
+            q = Queue(config_path, self.logger)
+            with q._with_state_lock() as state:
+                state["tasks"] = {
+                    "task_a": {
+                        "done": True,
+                        "running": [],
+                        "history": [{"status": "failed", "job_id": "000001"}],
+                    }
+                }
+
+            runner = CliRunner()
+            default_result = runner.invoke(cli, ["queue", str(config_path), "--task", "task_a"])
+            checked_result = runner.invoke(cli, ["queue", str(config_path), "--task", "task_a", "--check-done"])
+
+            self.assertEqual(default_result.exit_code, 0, default_result.output)
+            self.assertIn("Status: DONE\n", default_result.output)
+            self.assertNotIn("DONE (failed)", default_result.output)
+            self.assertEqual(checked_result.exit_code, 0, checked_result.output)
+            self.assertIn("Status: DONE (failed)", checked_result.output)
 
 
 if __name__ == "__main__":

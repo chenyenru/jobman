@@ -500,7 +500,13 @@ def storage():
 @click.option("--shard-stats", is_flag=True, help="Query GCS _SUCCESS markers and show completed/remaining resumable shards")
 @click.option("--shard-stats-ttl", default=300, show_default=True, help="Seconds to reuse cached unfinished shard stats")
 @click.option("--refresh-shard-stats", is_flag=True, help="Ignore cached shard stats and refresh from GCS")
-def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair, shard_stats, shard_stats_ttl, refresh_shard_stats):
+@click.option(
+    "--skip-done-check/--check-done",
+    default=True,
+    show_default=True,
+    help="Trust tasks marked DONE without rechecking terminal status or GCS shards.",
+)
+def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, cleanup, done, validate_queue, repair, shard_stats, shard_stats_ttl, refresh_shard_stats, skip_done_check):
     """View or manage task queue status."""
     from tabulate import tabulate
     from jobman.queue import Queue
@@ -958,7 +964,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         total = _resume_total_shards(task_cfg)
         if total in ("-", "?"):
             return "-"
-        if task_state and task_state.get('done', False):
+        if skip_done_check and task_state and task_state.get('done', False):
             return f"{total}/{total}"
         completed = _completed_shard_count(task_cfg)
         if completed is None:
@@ -969,7 +975,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         total = _resume_total_shards(task_cfg)
         if total in ("-", "?"):
             return "-"
-        if task_state and task_state.get('done', False):
+        if skip_done_check and task_state and task_state.get('done', False):
             return "0"
         completed = _completed_shard_count(task_cfg)
         if completed is None:
@@ -988,12 +994,12 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
     if shard_stats and not task:
         with q._with_state_lock() as state:
             tasks_state = state.get('tasks', {})
-            unfinished_tasks = [
+            tasks_to_check = [
                 task_cfg
                 for task_cfg in q.all_tasks.values()
-                if not tasks_state.get(task_cfg.get('id'), {}).get('done', False)
+                if not skip_done_check or not tasks_state.get(task_cfg.get('id'), {}).get('done', False)
             ]
-        _prefetch_shard_counts(unfinished_tasks)
+        _prefetch_shard_counts(tasks_to_check)
         _write_persistent_shard_stats_cache()
 
     if cleanup:
@@ -1065,7 +1071,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     history = task_state.get('history', [])
                     if history:
                         last_entry = history[-1]
-                        status = last_entry.get('status', 'completed').upper()
+                        status = "DONE" if skip_done_check else last_entry.get('status', 'completed').upper()
                         ended = last_entry.get('ended', '?')
                         job_id = last_entry.get('job_id', '?')
                     else:
@@ -1154,6 +1160,9 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
             print(f"Task '{task}' not found in config.")
             return
 
+        with q._with_state_lock() as state:
+            task_state_for_stats = dict(state.get('tasks', {}).get(task, {}))
+
         print(f"\n=== Task: {task} ===\n")
 
         # Task configuration
@@ -1166,8 +1175,8 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
         print(f"  Run: {task_config.get('run', 'N/A')}")
         print(f"  Total Shards: {_resume_total_shards(task_config)}")
         if shard_stats:
-            print(f"  Shard Progress: {_shard_progress(task_config)}")
-            print(f"  Shards Left: {_shards_left(task_config)}")
+            print(f"  Shard Progress: {_shard_progress(task_config, task_state_for_stats)}")
+            print(f"  Shards Left: {_shards_left(task_config, task_state_for_stats)}")
         print(f"  Max Jobs: {task_config.get('max_jobs', 1)}")
         print(f"  Max Retries: {task_config.get('max_retries') or q.max_retries}")
         depends_on = task_config.get('depends_on')
@@ -1190,7 +1199,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
 
             if done:
                 history = task_state.get('history', [])
-                if history:
+                if history and not skip_done_check:
                     last_status = history[-1].get('status', 'completed')
                     print(f"  Status: DONE ({last_status})")
                 else:
@@ -1325,7 +1334,7 @@ def queue_status(config_path, reset, reset_all, reset_failed, prioritize, task, 
                     done_count += 1
                     # Check last history entry to show more specific status
                     history = task_state.get('history', [])
-                    if history:
+                    if history and not skip_done_check:
                         last_status = history[-1].get('status', 'completed')
                         if last_status == 'failed':
                             status = "FAILED"
