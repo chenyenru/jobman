@@ -89,6 +89,21 @@ class MultiWorkerRunner:
             if rc == 0:
                 return 0
 
+            # A spot preemption tears the TPU VM down: gcloud then prints
+            # "NOT_FOUND: Resource '...' was not found" (or a preemption notice)
+            # and exits 1 -- NOT the ssh connection code 255. Left as-is that
+            # looks like a real command failure, so the queue runner marks the
+            # task 'failed' and re-claims it against the dead node forever.
+            # Normalize it to 255 so it is classified as an interruption and the
+            # outer loop re-requests the TPU (delete SUSPENDED QR -> requeue).
+            if rc != 0 and self._output_indicates_node_gone(logf):
+                self.logger.warning(
+                    f"{self.action} worker {i}: TPU node not found / preempted "
+                    f"(gcloud exit {rc}) -- treating as connection failure"
+                )
+                self._retry_attempted = True
+                return 255
+
             # Check if this is a connection-related failure (exit code 255 for SSH)
             # For other errors (like command failed), don't retry
             if rc != 255 and attempt == 0:
@@ -106,7 +121,34 @@ class MultiWorkerRunner:
         self.logger.error(f"{self.action} worker {i}: SSH failed after {max_retries} attempts")
         self._retry_attempted = True  # Mark retries were attempted
         return rc
-        
+
+    # Signatures in gcloud/ssh output that mean the TPU VM itself is gone
+    # (spot preemption / teardown) rather than the remote command having failed.
+    _NODE_GONE_MARKERS = (
+        "was not found",              # gcloud: NOT_FOUND: Resource '...' was not found
+        "not_found",
+        "is being preempted",         # gcloud/ssh preemption notice
+        "tpu is being preempted",
+    )
+
+    def _output_indicates_node_gone(self, logf, tail_bytes: int = 4096) -> bool:
+        """Return True if the tail of a per-worker log shows the TPU node is gone.
+
+        gcloud exits 1 (not the ssh code 255) when the node has been deleted, so
+        the exit code alone can't distinguish preemption from a command failure;
+        the stderr text is the reliable signal.
+        """
+        try:
+            with open(logf, "rb") as fh:
+                try:
+                    fh.seek(-tail_bytes, os.SEEK_END)
+                except OSError:
+                    fh.seek(0)
+                tail = fh.read().decode("utf-8", "replace").lower()
+        except OSError:
+            return False
+        return any(marker in tail for marker in self._NODE_GONE_MARKERS)
+
     def _scp(self, i: int, local_path: str, remote_path: str, recursive: bool = False) -> int:
         logf = self._per_worker_log(i)
         cmd = [
