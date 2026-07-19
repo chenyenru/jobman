@@ -5,6 +5,7 @@
 
 repos:
   tpu_vero_eval: git@github.com:chenyenru/tpu-vero-eval.git
+  qwen3vl_tpu: git@github.com:chenyenru/qwen3vl-tpu.git
 
 defaults:
   repo: tpu_vero_eval
@@ -17,6 +18,65 @@ defaults:
 accelerators:
   v5p-128:
     tasks: &pass64_tasks
+      - id: qwen3vl8b_grpo_vanilla_chartqa_pass64_u224_1120
+        repo: qwen3vl_tpu
+        branch: codex/vanilla-chartqa-pass64
+        workdir: repo/qwen3vl-tpu
+        run: |
+          set -euo pipefail
+          git submodule update --init vendor/tunix
+
+          checkpoint_dir="/home/rebecca/bucket/tunix_runs/qwen3vl8b_vero_gpu256_tunix_v1_metrics_v3_u1760_20260718/20260718T080416Z/checkpoints"
+          model_path="/home/rebecca/bucket/models/Qwen3-VL-8B-Instruct"
+          smoke_name="qwen3vl8b_grpo_vanilla_chartqa_pass64_u224_1120_smoke"
+          smoke_gcs="gs://rebecca_central1/lmms_eval/$smoke_name"
+
+          echo "[gate] all-worker checkpoint-224 vanilla smoke"
+          env \
+            TPU_NAME="$TPU_NAME" \
+            ZONE="$ZONE" \
+            TPU_SSH_USER="$TPU_SSH_USER" \
+            NUM_WORKERS="$NUM_HOSTS" \
+            VENV_PYTHON="$VENV_PYTHON" \
+            HF_HOME="$HF_HOME" \
+            HF_HUB_CACHE="$HF_HUB_CACHE" \
+            HF_DATASETS_CACHE="$HF_DATASETS_CACHE" \
+            CHECKPOINT_DIR="$checkpoint_dir" \
+            CHECKPOINT_STEPS="224" \
+            MODEL_PATH="$model_path" \
+            TOTAL_SHARDS="256" \
+            SHARD_STOP="8" \
+            NUM_CANDIDATES="2" \
+            MERGE_ON_WORKER_ZERO="0" \
+            RUN_NAME="$smoke_name" \
+            GCS_OUTPUT="$smoke_gcs" \
+            bash scripts/run_eval_chartqa_vanilla_passk.sh
+
+          smoke_count="$(gcloud storage ls "$smoke_gcs/step_0224/shard_*/_SUCCESS" | wc -l)"
+          test "$smoke_count" -eq 8
+          echo "[gate] passed: $smoke_count/8 all-worker smoke shards"
+
+          full_name="qwen3vl8b_grpo_vanilla_chartqa_pass64_u224_1120"
+          env \
+            TPU_NAME="$TPU_NAME" \
+            ZONE="$ZONE" \
+            TPU_SSH_USER="$TPU_SSH_USER" \
+            NUM_WORKERS="$NUM_HOSTS" \
+            VENV_PYTHON="$VENV_PYTHON" \
+            HF_HOME="$HF_HOME" \
+            HF_HUB_CACHE="$HF_HUB_CACHE" \
+            HF_DATASETS_CACHE="$HF_DATASETS_CACHE" \
+            CHECKPOINT_DIR="$checkpoint_dir" \
+            CHECKPOINT_STEPS="224,448,672,896,1120" \
+            MODEL_PATH="$model_path" \
+            TOTAL_SHARDS="256" \
+            SHARD_STOP="256" \
+            NUM_CANDIDATES="64" \
+            MERGE_ON_WORKER_ZERO="1" \
+            RUN_NAME="$full_name" \
+            GCS_OUTPUT="gs://rebecca_central1/lmms_eval/$full_name" \
+            bash scripts/run_eval_chartqa_vanilla_passk.sh
+
       - id: qwen3vl8b_instruct_cv_bench_pass64_native
         run: |
           set -euo pipefail
@@ -954,4 +1014,7 @@ accelerators:
             bash examples/eval_qwen3vl_tpu.sh
 
   v5p-32:
+    tasks: *pass64_tasks
+
+  v5p-64:
     tasks: *pass64_tasks
