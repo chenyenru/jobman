@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-expected_sha="56fa60fffe9df3567fe79c277bb95ff28bb28be3"
+expected_sha="79d62b84a227f34ff3d103115025763b5c1e4daf"
 expected_mount="/home/rebecca/bucket"
 expected_bucket="rebecca_east5"
 

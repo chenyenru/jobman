@@ -4,10 +4,10 @@ retry_for: 14d
 
 source:
   repo: git@github.com:chenyenru/qwen3vl-tpu.git
-  ref: 56fa60fffe9df3567fe79c277bb95ff28bb28be3
+  ref: 79d62b84a227f34ff3d103115025763b5c1e4daf
 
 environment:
-  QWEN3VL_PINNED_SHA: 56fa60fffe9df3567fe79c277bb95ff28bb28be3
+  QWEN3VL_PINNED_SHA: 79d62b84a227f34ff3d103115025763b5c1e4daf
   QWEN3VL_ROLLOUT_ENGINE: vanilla
   QWEN3VL_TRAIN_ENTRYPOINT: python -m qwen3vl.grpo
 run:
