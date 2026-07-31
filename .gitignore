@@ -18,6 +18,10 @@ config/*
 !config/test_jobman.yaml
 !config/pass64_v5p64_jobman.yaml
 !config/pass64_v5p64_tasks.yaml
+!config/v2/
+config/v2/*
+!config/v2/chartqa-vanilla-v5p128-east5-hold/
+!config/v2/chartqa-vanilla-v5p128-east5-hold/**
 
 assets/*
 !assets/maxtext-requirements.txt
@@ -25,4 +29,5 @@ assets/*
 .c*/
 
 *.sh
+!config/v2/chartqa-vanilla-v5p128-east5-hold/tasks/hold/run.sh
 /*.py

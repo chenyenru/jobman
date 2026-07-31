@@ -1,0 +1,35 @@
+version: 2
+name: chartqa-vanilla-v5p128-east5-hold
+capacity: 1
+idle_timeout: 10m
+
+tpu:
+  project: vision-mix
+  zone: us-east5-a
+  accelerator: v5p-128
+  runtime_version: v2-alpha-tpuv5
+  spot: true
+
+storage:
+  bucket: rebecca_east5
+  mount: /home/rebecca/bucket
+
+remote:
+  user: rebecca
+  ssh_key: ~/.ssh/google_compute_engine
+  files:
+    - source: ~/.ssh/jobman_github
+      destination: ~/.ssh/jobman_github
+      mode: "0600"
+    - source: ~/.ssh/jobman_github.pub
+      destination: ~/.ssh/jobman_github.pub
+      mode: "0644"
+    - source: ~/.ssh/known_hosts
+      destination: ~/.ssh/known_hosts
+      mode: "0644"
+    - source: setup/github-ssh-config
+      destination: ~/.ssh/config
+      mode: "0600"
+
+environment: {}
+bootstrap: []
