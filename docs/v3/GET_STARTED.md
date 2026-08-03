@@ -1,6 +1,12 @@
+> **Archived Jobman v3 documentation.** This document describes the legacy
+> implementation that predates Jobman v4. It is preserved for historical
+> reference and may not match the current code. See the [archive index](INDEX.md).
+
+---
+
 # Get Started
 
-This is the doc for you to understand the basics about TPUs and create your first job with jobman! 
+This is the doc for you to understand the basics about TPUs and create your first job with jobman!
 
 ## Table of Contents
 
@@ -95,7 +101,7 @@ This guide explains each part of the configuration file and how to customize it 
 ### `job`
 Defines global job behavior.
 
-- **`name`**: A human-readable label for the run. Shows up in dashboards/logs.  
+- **`name`**: A human-readable label for the run. Shows up in dashboards/logs.
   *Tip:* Encode model, scale, and purpose (e.g., `pretrain-llama3-8b-200b-tune`).
 - **`env_type`**: Runtime environment. `docker` means all work happens inside a container. You may also choose `conda` or `venv`.
 - **`loop`**: If `true`, the job restarts automatically on exit (useful for spot/preemptible TPUs or iterative jobs).
@@ -114,17 +120,17 @@ job:
 ### `tpu`
 Requests and configures TPU resources.
 
-- **`allocation_mode`**:  
-  - `tpu-vm`: direct, legacy style allocation.  
+- **`allocation_mode`**:
+  - `tpu-vm`: direct, legacy style allocation.
   - `queued-resources`: recommended; queues the request until capacity is available.
 - **`accelerator`**: TPU type/size (e.g., `v4-8`, `v4-32`, `v4-128`). Pick based on model/global batch and budget.
 - **`name`**: TPU resource name. Interpolates variables (e.g., `yufeng-${tpu.accelerator}`) so names stay descriptive.
-- **`zone`**: Compute *zone* (e.g., `us-central2-b`).  
+- **`zone`**: Compute *zone* (e.g., `us-central2-b`).
   *Rule of thumb:* Keep your **bucket** in the same **region** (here: `us-central2`) to reduce latency and egress costs.
 - **`version`**: Base TPU VM image (e.g., `tpu-ubuntu2204-base`).
-- **`pricing`**:  
-  - `spot`: cheapest; can be evicted.  
-  - `ondemand`: standard pricing.  
+- **`pricing`**:
+  - `spot`: cheapest; can be evicted.
+  - `ondemand`: standard pricing.
   - `preemptible`: legacy term on some platforms; similar to spot.
 - **`flags`**: Additional flags you want to use when requesting the TPU resource.
 
@@ -141,7 +147,7 @@ tpu:
   flags: null
 ```
 
-Side Note: my personal experience with using different types of TPUs.  
+Side Note: my personal experience with using different types of TPUs.
 In my use cases, I train 2B-8B large language models with 64-256 TPU cores. You may refer to the speed comparison profiled by Taiming Lu and me:
 | Device | Tokens/s | Tokens/h | Tokens/day | Comparison |
 |:--:|:--:|:--:|:--:|:--:|
@@ -152,7 +158,7 @@ In my use cases, I train 2B-8B large language models with 64-256 TPU cores. You 
 | v5e-1(estimated) | 1,203 | 4.3M | 0.10B | 46\% |
 | v6e-1 | 3,627 | 13M | 0.31B | 141\% |
 
-Undoubtedly v6e TPUs are the strongest TPUs, but in our experience v6e tpus (v6e-{32,64,...})have very long queue time and are usually preempted in the blink of an eye. Therefore, v4 and v5e are more recommended for stable experiments.   
+Undoubtedly v6e TPUs are the strongest TPUs, but in our experience v6e tpus (v6e-{32,64,...})have very long queue time and are usually preempted in the blink of an eye. Therefore, v4 and v5e are more recommended for stable experiments.
 For more information, see [Boya's doc](https://github.com/boyazeng/tpu_intro/blob/main/TPU.md).
 
 ---
@@ -160,9 +166,9 @@ For more information, see [Boya's doc](https://github.com/boyazeng/tpu_intro/blo
 ### `gcsfuse`
 Mounts a GCS bucket into the VM filesystem.
 
-- **`bucket_name`**: Your GCS bucket (e.g., `llm_pruning_us_central2_b`).  
+- **`bucket_name`**: Your GCS bucket (e.g., `llm_pruning_us_central2_b`).
   *Note:* Bucket lives at **region** scope; choose same region as the TPU’s zone’s region.
-- **`mount_path`**: Local path where the bucket will appear (e.g., `/home/zephyr/gcs-bucket`).  
+- **`mount_path`**: Local path where the bucket will appear (e.g., `/home/zephyr/gcs-bucket`).
   *Use cases:* datasets, checkpoints, scripts.
 
 e.g.
@@ -191,7 +197,7 @@ ssh:
   identities:
     - private_key: ~/.ssh/id_rsa
       public_key: ~/.ssh/id_rsa.pub
-      config_entry: | 
+      config_entry: |
         Host 10.* 34.* 35.*
           IdentityFile ~/.ssh/id_rsa
           IdentitiesOnly yes
@@ -209,20 +215,20 @@ ssh:
 Container runtime settings for reproducible environments.
 
 - **`image`**: Docker image to run (e.g., `yx3038/maxtext_base_image:latest`). Pin versions for reproducibility.
-- **`env_vars`**: 
-- **`flags`**: Extra `docker run` flags.  
+- **`env_vars`**:
+- **`flags`**: Extra `docker run` flags.
   - `-u <user_id>`: Specify user id, permission, and ownership inside of the container.
   - `-v <volume>`: Host paths mounted inside the container.
   - `-w <work_dir>`: Default working directory inside the container.
   - `--env <env_var>`: Environment variables injected into the container.
   - `--network=host`: shares host network (useful for TPU comms, faster GCS access).
-  - `--privileged`: grants extended privileges (needed for some low-level ops).  
+  - `--privileged`: grants extended privileges (needed for some low-level ops).
 
 e.g.
 ```yml
 docker:
   image: yx3038/maxtext_base_image:latest
-  flags: 
+  flags:
     - "--privileged"
     - "--network=host"
     - "--env HOME=/home/zephyr"
@@ -239,7 +245,7 @@ docker:
 (Optional) Create/use a Conda env inside the container.
 
 - **`name`**: Conda env name (e.g., `maxtext-conda`). Will be saved at `~/<name>`.
-- **`config_file`**: Path to an `maxtext-env.yaml` with Conda deps.  
+- **`config_file`**: Path to an `maxtext-env.yaml` with Conda deps.
   *Tip:* Use either Conda *or* venv—keeping both increases maintenance.
 
 e.g.
@@ -256,14 +262,14 @@ conda:
 
 - **`name`**: Venv name (e.g., `maxtext-venv`). Will be saved at `~/<name>`.
 - **`requirements_file`**: `pip` requirements file path.
-- **`python`**: Python version for the venv (e.g., `"3.10"` or `"python3.10"`).  
+- **`python`**: Python version for the venv (e.g., `"3.10"` or `"python3.10"`).
 
 e.g.
 ```yml
 venv:
   name: maxtext-venv
-  requirements_file: assets/requirements.txt  
-  python: "python3.10" 
+  requirements_file: assets/requirements.txt
+  python: "python3.10"
 ```
 ---
 
@@ -271,9 +277,9 @@ venv:
 The actual workload to run on the TPU VM (inside the container).
 
 - **`cmd`**: A shell script block that orchestrates your run.
-- **`workers`**: Which hosts run the command.  
-  - `[0]`: only the first host (controller).  
-  - `"all"`: run on all hosts (for symmetric multi-host jobs).  
+- **`workers`**: Which hosts run the command.
+  - `[0]`: only the first host (controller).
+  - `"all"`: run on all hosts (for symmetric multi-host jobs).
   - `[0,1,...]`: explicit list if needed.
 
 e.g.

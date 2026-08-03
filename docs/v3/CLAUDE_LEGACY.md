@@ -1,3 +1,9 @@
+> **Archived Jobman v3 documentation.** This document describes the legacy
+> implementation that predates Jobman v4. It is preserved for historical
+> reference and may not match the current code. See the [archive index](INDEX.md).
+
+---
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.

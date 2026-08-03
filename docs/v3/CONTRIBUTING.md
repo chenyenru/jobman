@@ -1,3 +1,9 @@
+> **Archived Jobman v3 documentation.** This document describes the legacy
+> implementation that predates Jobman v4. It is preserved for historical
+> reference and may not match the current code. See the [archive index](INDEX.md).
+
+---
+
 # Contribute to JobMan
 
 ## Detailed Breakdown of Jobman
@@ -40,7 +46,7 @@ Jobman is a prefix for "Job Management System for TPUs", which is responsible fo
 Note it's almost impossible to make jobman a never-ending process, yet once the process is killed, information will be lost. Therefore, jobman lives as the data stored in `jobs/.jobman`. It's also important that you don't mess up with the files in `jobs/.jobman` unless you know what you're doing.
 
 ### TPU
-TPU is the class that manages the lifecycle of tpus. Jobman supports 2 allocation mode for TPUs: 
+TPU is the class that manages the lifecycle of tpus. Jobman supports 2 allocation mode for TPUs:
 - tpu-vm: in this mode, TPU creation request is submitted repeatedly until TPU is alive.
 - queued-resources: in this mode, a queue request is created, and the process goes dormant, and detects TPU VM status repeatedly until it's alive.
 
@@ -60,11 +66,11 @@ docker pull {image}
 EONG
 """
 def _get_check_steps(self, i):
-    yield self._ssh(i, f"docker image inspect {self.image}") 
+    yield self._ssh(i, f"docker image inspect {self.image}")
     # check if the docker image exists
 
 def _get_setup_steps(self, i):
-    yield self._ssh(i, install_cmd.format(image=self.image))  
+    yield self._ssh(i, install_cmd.format(image=self.image))
     # ssh to remote hosts and pull the docker image
 ```
 Note `yield` is used because the runner executes one step at a time, and exits immediately once a step fails.
@@ -75,10 +81,10 @@ Note `yield` is used because the runner executes one step at a time, and exits i
 - [x] add profiler for usage/quota
 - [ ] add an email notifier of job status
 - [x] add user separation
-- [ ] add a complete set of unit tests. 
+- [ ] add a complete set of unit tests.
 
 ## Contribution Guidelines
 Here is a simple guideline to contribute to Jobman.
-- You can try to complete existing features, or propose new features. 
+- You can try to complete existing features, or propose new features.
 - For bug reports or if you don't understand the implementation of Jobman, open issues and contact [Yufeng](mailto:yx3038@nyu.edu).
 - Open PRs if you want to make code contributions.
