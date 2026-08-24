@@ -1,0 +1,584 @@
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import signal
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+from jobman.config import LoadedQueue, infer_num_workers
+
+
+class CloudError(RuntimeError):
+    pass
+
+
+class PermanentCloudError(CloudError):
+    pass
+
+
+class ProvisionTimeout(CloudError):
+    pass
+
+
+class ProvisionCancelled(CloudError):
+    pass
+
+
+_STALE_TPU_HOST_KEY_RE = re.compile(
+    r'ssh-keygen -f "[^"]*/google_compute_known_hosts" -R '
+    r'"(?P<alias>tpu\.[A-Za-z0-9._+\-]+)"'
+)
+
+
+def stale_tpu_host_aliases(text: str) -> tuple[str, ...]:
+    """Extract only gcloud's exact stale TPU host aliases from SSH output."""
+    return tuple(sorted({
+        match.group("alias")
+        for match in _STALE_TPU_HOST_KEY_RE.finditer(text)
+    }))
+
+
+@dataclass(frozen=True)
+class WorkerResult:
+    worker: int
+    returncode: int
+    kind: str
+    log: str
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    outcome: str
+    detail: str
+    workers: dict[int, dict]
+
+
+def tpu_region(zone: str) -> str:
+    match = re.fullmatch(r"(?P<region>.+)-(?:[a-z]|ai[0-9]+[a-z])", zone.lower())
+    if not match:
+        raise PermanentCloudError(f"cannot derive region from TPU zone {zone!r}")
+    return match.group("region")
+
+
+class CloudRuntime:
+    _SSH_STATE_POLL_SECONDS = 30
+    _SSH_TERMINATE_GRACE_SECONDS = 5
+    _PERMANENT_MARKERS = (
+        "permission_denied",
+        "permission denied",
+        "unauthenticated",
+        "invalid_argument",
+        "invalid argument",
+        "does not have permission",
+    )
+
+    def __init__(self, queue: LoadedQueue):
+        self.queue = queue
+        self.config = queue.config
+        self.num_workers = infer_num_workers(self.config.tpu.accelerator)
+
+    def _project_args(self) -> list[str]:
+        return ["--project", self.config.tpu.project] if self.config.tpu.project else []
+
+    def _run(self, command: list[str], *, check: bool = False, stdout=None, stderr=None) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            command,
+            text=True,
+            stdout=stdout if stdout is not None else subprocess.PIPE,
+            stderr=stderr if stderr is not None else subprocess.PIPE,
+            check=False,
+        )
+        if check and result.returncode:
+            detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+            lowered = detail.lower()
+            error_type = PermanentCloudError if any(marker in lowered for marker in self._PERMANENT_MARKERS) else CloudError
+            raise error_type(f"command failed ({result.returncode}): {' '.join(command)}\n{detail}")
+        return result
+
+    def validate_bucket_region(self) -> None:
+        bucket = self.config.storage.bucket
+        result = self._run(
+            [
+                "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
+                "--format=json",
+                *self._project_args(),
+            ],
+            check=True,
+        )
+        try:
+            metadata = json.loads(result.stdout)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise PermanentCloudError(f"could not parse metadata for gs://{bucket}") from exc
+        location = str(metadata.get("location", "")).lower()
+        location_type = str(metadata.get("location_type", metadata.get("locationType", ""))).lower()
+        expected = tpu_region(self.config.tpu.zone)
+        if location_type != "region":
+            raise PermanentCloudError(
+                f"bucket gs://{bucket} must be regional; locationType is {location_type or 'missing'}"
+            )
+        if location != expected:
+            raise PermanentCloudError(
+                f"bucket gs://{bucket} is in {location or 'an unknown location'}, but TPU zone "
+                f"{self.config.tpu.zone} is in {expected}"
+            )
+
+    def _vm_state(self, name: str) -> str:
+        result = self._run(
+            [
+                "gcloud", "alpha", "compute", "tpus", "tpu-vm", "describe", name,
+                "--zone", self.config.tpu.zone, "--format=value(state)", *self._project_args(),
+            ]
+        )
+        if result.returncode:
+            text = ((result.stderr or "") + (result.stdout or "")).lower()
+            if "not_found" in text or "was not found" in text:
+                return "NOT_FOUND"
+            if any(marker in text for marker in self._PERMANENT_MARKERS):
+                raise PermanentCloudError(text.strip())
+            return "UNKNOWN"
+        return (result.stdout or "").strip().upper() or "NOT_FOUND"
+
+    def _qr_state(self, name: str) -> str:
+        result = self._run(
+            [
+                "gcloud", "compute", "tpus", "queued-resources", "describe", name,
+                "--zone", self.config.tpu.zone, "--format=value(state)", *self._project_args(),
+            ]
+        )
+        if result.returncode:
+            text = ((result.stderr or "") + (result.stdout or "")).lower()
+            if "not_found" in text or "was not found" in text:
+                return "NOT_FOUND"
+            if any(marker in text for marker in self._PERMANENT_MARKERS):
+                raise PermanentCloudError(text.strip())
+            return "UNKNOWN"
+        raw = (result.stdout or "").strip()
+        for part in raw.split(";"):
+            if part.strip().startswith("state="):
+                return part.split("=", 1)[1].strip().upper()
+        return raw.upper() or "NOT_FOUND"
+
+    def node_is_gone(self, name: str) -> bool:
+        vm = self._vm_state(name)
+        if vm in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED", "NOT_FOUND"}:
+            qr = self._qr_state(name)
+            return qr in {"FAILED", "SUSPENDED", "NOT_FOUND"} or vm != "NOT_FOUND"
+        return False
+
+    def ensure_ready(self, name: str, *, deadline: float, poll_interval: float = 30, should_stop=None) -> None:
+        while time.time() < deadline:
+            if should_stop and should_stop():
+                raise ProvisionCancelled(f"TPU provisioning for {name} was cancelled because the queue is stopping")
+            vm = self._vm_state(name)
+            if vm in {"READY", "ACTIVE"}:
+                return
+            qr = self._qr_state(name)
+            if qr in {"FAILED", "SUSPENDED"} or vm in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED"}:
+                self.delete(name)
+                vm = qr = "NOT_FOUND"
+            if vm == "NOT_FOUND" and qr == "NOT_FOUND":
+                command = [
+                    "gcloud", "compute", "tpus", "queued-resources", "create", name,
+                    "--node-id", name,
+                    "--zone", self.config.tpu.zone,
+                    "--accelerator-type", self.config.tpu.accelerator,
+                    "--runtime-version", self.config.tpu.runtime_version,
+                    "--quiet",
+                    *self._project_args(),
+                ]
+                if self.config.tpu.spot:
+                    command.append("--spot")
+                result = self._run(command)
+                if result.returncode:
+                    detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+                    lowered = detail.lower()
+                    if "already_exists" not in lowered:
+                        error_type = PermanentCloudError if any(
+                            marker in lowered for marker in self._PERMANENT_MARKERS
+                        ) else CloudError
+                        raise error_type(detail or "queued-resource creation failed")
+            time.sleep(min(poll_interval, max(0, deadline - time.time())))
+        raise ProvisionTimeout(f"TPU {name} was not ready before the job retry deadline")
+
+    def delete(self, name: str) -> None:
+        commands = [
+            [
+                "gcloud", "alpha", "compute", "tpus", "tpu-vm", "delete", name,
+                "--zone", self.config.tpu.zone, "--quiet", *self._project_args(),
+            ],
+            [
+                "gcloud", "compute", "tpus", "queued-resources", "delete", name,
+                "--zone", self.config.tpu.zone, "--quiet", *self._project_args(),
+            ],
+        ]
+        for command in commands:
+            result = self._run(command)
+            if result.returncode:
+                detail = ((result.stderr or "") + (result.stdout or "")).strip()
+                lowered = detail.lower()
+                if not any(marker in lowered for marker in ("not_found", "was not found")):
+                    error_type = PermanentCloudError if any(
+                        marker in lowered for marker in self._PERMANENT_MARKERS
+                    ) else CloudError
+                    raise error_type(detail or f"could not delete TPU resource {name}")
+
+    def _ssh_command(self, name: str, worker: int, script: str) -> list[str]:
+        command = [
+            "gcloud", "alpha", "compute", "tpus", "tpu-vm", "ssh",
+            f"{self.config.remote.user}@{name}",
+            "--zone", self.config.tpu.zone,
+            f"--worker={worker}",
+            "--quiet",
+            "--command", f"bash -lc {shlex.quote(script)}",
+            *self._project_args(),
+        ]
+        if self.config.remote.ssh_key:
+            key = str(Path(self.config.remote.ssh_key).expanduser())
+            command.extend(["--ssh-flag=-i", f"--ssh-flag={key}"])
+        return command
+
+    def _scp_command(self, name: str, worker: int, source: Path, destination: str) -> list[str]:
+        command = [
+            "gcloud", "alpha", "compute", "tpus", "tpu-vm", "scp", str(source),
+            f"{self.config.remote.user}@{name}:{destination}",
+            "--zone", self.config.tpu.zone,
+            f"--worker={worker}",
+            "--quiet",
+            *self._project_args(),
+        ]
+        if self.config.remote.ssh_key:
+            key = str(Path(self.config.remote.ssh_key).expanduser())
+            command.extend(["--scp-flag=-i", f"--scp-flag={key}"])
+        return command
+
+    @classmethod
+    def _terminate_process_group(cls, process: subprocess.Popen) -> None:
+        """Stop gcloud and the SSH child it created for a vanished TPU."""
+        if process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=cls._SSH_TERMINATE_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+    def _run_ssh_once(self, name: str, worker: int, script: str, log: Path) -> int:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("ab") as output:
+            process = subprocess.Popen(
+                self._ssh_command(name, worker, script),
+                stdout=output,
+                stderr=output,
+                start_new_session=True,
+            )
+            while True:
+                try:
+                    return process.wait(timeout=self._SSH_STATE_POLL_SECONDS)
+                except subprocess.TimeoutExpired:
+                    if not self.node_is_gone(name):
+                        continue
+                    returncode = process.poll()
+                    if returncode is not None:
+                        return returncode
+                    output.write(
+                        b"\n[jobman] TPU control plane reports a terminal state; "
+                        b"stopping gcloud SSH so the job can be requeued\n"
+                    )
+                    output.flush()
+                    self._terminate_process_group(process)
+                    return 255
+
+    def _run_ssh(self, name: str, worker: int, script: str, log: Path) -> int:
+        returncode = self._run_ssh_once(name, worker, script, log)
+        if (
+            returncode == 255
+            and not self.node_is_gone(name)
+            and self._clear_stale_tpu_host_keys(log)
+        ):
+            with log.open("ab") as output:
+                output.write(
+                    b"\n[jobman] removed stale gcloud TPU host key; retrying SSH once\n"
+                )
+            return self._run_ssh_once(name, worker, script, log)
+        return returncode
+
+    @staticmethod
+    def _clear_stale_tpu_host_keys(log: Path) -> bool:
+        aliases = stale_tpu_host_aliases(log.read_text(errors="replace"))
+        if not aliases:
+            return False
+        known_hosts = Path("~/.ssh/google_compute_known_hosts").expanduser()
+        if not known_hosts.is_file():
+            return False
+        removed = False
+        for alias in aliases:
+            result = subprocess.run(
+                ["ssh-keygen", "-f", str(known_hosts), "-R", alias],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if result.returncode == 0:
+                removed = True
+        return removed
+
+    def prepare(self, name: str, log_dir: Path) -> None:
+        mount = self.config.storage.mount
+        bucket = self.config.storage.bucket
+        workers = tuple(range(self.num_workers))
+
+        def run_parallel(selected, operation):
+            selected = tuple(selected)
+            if not selected:
+                return []
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(selected)
+            ) as executor:
+                # executor.map preserves worker order, so error selection stays
+                # deterministic even though the operations run concurrently.
+                return list(executor.map(operation, selected))
+
+        mount_script = f"""
+set -euo pipefail
+bucket={shlex.quote(bucket)}
+mount_path={shlex.quote(mount)}
+check_source() {{
+  if mountpoint -q "$mount_path"; then
+    found=0
+    while read -r source fstype; do
+      [ -n "$source" ] || continue
+      found=1
+      case "$source" in "$bucket"|"gcsfuse#$bucket") ;; *) echo "wrong mount source: $source"; return 1;; esac
+      case "$fstype" in fuse.gcsfuse|fuse) ;; *) echo "wrong mount type: $fstype"; return 1;; esac
+    done < <(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$mount_path" 2>/dev/null || true)
+    [ "$found" -eq 1 ] || {{ echo "mounted path has no discoverable source"; return 1; }}
+  fi
+}}
+check_source
+if ! mountpoint -q "$mount_path"; then
+  sudo mkdir -p "$mount_path"
+  if [ -n "$(find "$mount_path" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    echo "unmounted bucket path is not empty: $mount_path"
+    exit 2
+  fi
+  sudo chown "$(id -u):$(id -g)" "$mount_path"
+  if ! command -v gcsfuse >/dev/null 2>&1; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      echo "gcsfuse is missing and automatic installation only supports Debian/Ubuntu"
+      exit 2
+    fi
+    wait_for_apt_locks() {{
+      local attempt
+      for attempt in $(seq 1 720); do
+        if ! sudo fuser \
+          /var/lib/dpkg/lock-frontend \
+          /var/lib/dpkg/lock \
+          /var/cache/apt/archives/lock \
+          /var/lib/apt/lists/lock >/dev/null 2>&1; then
+          return 0
+        fi
+        sleep 5
+      done
+      echo "timed out waiting for package-manager locks"
+      return 1
+    }}
+    wait_for_apt_locks
+    sudo apt-get -o DPkg::Lock::Timeout=3600 update
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+      -o DPkg::Lock::Timeout=3600 install -y curl lsb-release ca-certificates
+    gcsfuse_repo="gcsfuse-$(lsb_release -c -s)"
+    echo "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $gcsfuse_repo main" \
+      | sudo tee /etc/apt/sources.list.d/gcsfuse.list >/dev/null
+    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+      | sudo tee /usr/share/keyrings/cloud.google.asc >/dev/null
+    wait_for_apt_locks
+    sudo apt-get -o DPkg::Lock::Timeout=3600 update
+    wait_for_apt_locks
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get \
+      -o DPkg::Lock::Timeout=3600 install -y gcsfuse
+  fi
+  command -v gcsfuse >/dev/null 2>&1 || {{ echo "gcsfuse installation failed"; exit 2; }}
+  if ! gcsfuse --implicit-dirs "$bucket" "$mount_path"; then
+    # Another bootstrap process may have mounted the same validated bucket
+    # after the mountpoint check above. Treat that benign race as success,
+    # but still fail closed unless the expected mount becomes visible.
+    for _ in 1 2 3 4 5; do
+      sleep 2
+      mountpoint -q "$mount_path" && break
+    done
+    mountpoint -q "$mount_path" || exit 2
+  fi
+fi
+check_source
+mountpoint -q "$mount_path"
+"""
+
+        def mount_worker(worker):
+            log = log_dir / f"prepare-worker-{worker}.log"
+            return worker, self._run_ssh(name, worker, mount_script, log), log
+
+        mount_results = run_parallel(workers, mount_worker)
+        for worker, returncode, log in mount_results:
+            if returncode:
+                detail = (
+                    f"bucket mount preparation lost worker {worker}; see {log}"
+                )
+                # gcloud/ssh uses 255 for transport loss.  This is an
+                # infrastructure failure, not proof that the bucket or mount
+                # configuration is invalid.  A Spot TPU can also disappear
+                # after the remote command starts and surface another return
+                # code, so confirm the control-plane state before classifying
+                # the failure as permanent.
+                if returncode == 255 or self.node_is_gone(name):
+                    raise CloudError(detail)
+                raise PermanentCloudError(
+                    f"bucket mount validation failed on worker {worker}; see {log}"
+                )
+
+        for remote, source in zip(self.config.remote.files, self.queue.remote_sources):
+            destination = remote.destination
+            if destination.startswith("~/"):
+                destination = f"/home/{self.config.remote.user}/{destination[2:]}"
+            if not destination.startswith("/"):
+                raise PermanentCloudError(f"remote file destination must be absolute or start with ~/: {destination}")
+
+            def stage_remote_file(worker):
+                parent = str(Path(destination).parent)
+                log = log_dir / f"prepare-worker-{worker}.log"
+                if self._run_ssh(name, worker, f"mkdir -p {shlex.quote(parent)}", log):
+                    return f"could not create remote file directory on worker {worker}"
+                result = self._run(self._scp_command(name, worker, source, destination))
+                if result.returncode:
+                    return f"could not stage {source} on worker {worker}: {result.stderr}"
+                if self._run_ssh(name, worker, f"chmod {remote.mode} {shlex.quote(destination)}", log):
+                    return f"could not chmod {destination} on worker {worker}"
+                return None
+
+            for error in run_parallel(workers, stage_remote_file):
+                if error:
+                    raise PermanentCloudError(error)
+
+        for index, (step, source) in enumerate(zip(self.config.bootstrap, self.queue.bootstrap_scripts)):
+            selected = list(range(self.num_workers)) if step.workers == "all" else step.workers
+            remote_path = f"/tmp/jobman-bootstrap-{index}.sh"
+
+            def run_bootstrap_step(worker):
+                result = self._run(self._scp_command(name, worker, source, remote_path))
+                if result.returncode:
+                    return worker, result.returncode, (
+                        f"could not stage bootstrap script on worker {worker}: {result.stderr}"
+                    )
+                log = log_dir / f"bootstrap-{index}-worker-{worker}.log"
+                returncode = self._run_ssh(
+                    name,
+                    worker,
+                    f"chmod 0700 {remote_path} && bash {remote_path}",
+                    log,
+                )
+                if returncode:
+                    return worker, returncode, (
+                        f"bootstrap step {index} failed on worker {worker}; see {log}"
+                    )
+                return None
+
+            failures = [
+                failure
+                for failure in run_parallel(selected, run_bootstrap_step)
+                if failure
+            ]
+            if failures:
+                # Bootstrap runs before an attempt exists.  A Spot TPU can
+                # disappear while the commands are active, which gcloud SSH
+                # normally reports as 255 but can also surface through another
+                # command exit code.  Check the complete parallel result set so
+                # a lower-numbered worker's script error cannot mask transport
+                # loss on a different worker.
+                transport_failure = next(
+                    (failure for failure in failures if failure[1] == 255),
+                    None,
+                )
+                if transport_failure is not None or self.node_is_gone(name):
+                    worker, _returncode, detail = transport_failure or failures[0]
+                    raise CloudError(
+                        f"bootstrap preparation lost worker {worker}: {detail}"
+                    )
+                # The TPU still exists and no SSH transport was lost, so the
+                # first worker-ordered error is a genuine bootstrap failure.
+                raise PermanentCloudError(failures[0][2])
+
+    def run_task(
+        self,
+        *,
+        name: str,
+        job_id: str,
+        attempt: int,
+        task: dict,
+        snapshot_dir: Path,
+        log_dir: Path,
+    ) -> TaskResult:
+        selected = list(range(self.num_workers)) if task["run"]["workers"] == "all" else task["run"]["workers"]
+        runtime_env = {
+            **{key: str(value) for key, value in self.config.environment.items()},
+            **{key: str(value) for key, value in task.get("environment", {}).items()},
+            "JOB_ID": job_id,
+            "ATTEMPT": str(attempt),
+            "TPU_NAME": name,
+            "TPU_ZONE": self.config.tpu.zone,
+            "TPU_WORKER_COUNT": str(self.num_workers),
+            "BUCKET_MOUNT": self.config.storage.mount,
+        }
+        exports = "\n".join(f"export {key}={shlex.quote(value)}" for key, value in runtime_env.items())
+        args = " ".join(shlex.quote(str(value)) for value in task["run"].get("args", []))
+        remote_root = f"/home/{self.config.remote.user}/.local/state/jobman/jobs/{job_id}/attempt-{attempt}"
+        remote_script = f"{remote_root}/run.sh"
+        workspace = f"{remote_root}/source"
+        command_script = f"""
+set -euo pipefail
+mkdir -p {shlex.quote(remote_root)}
+rm -rf {shlex.quote(workspace)}
+git clone --no-checkout -- {shlex.quote(task['source']['repo'])} {shlex.quote(workspace)}
+git -C {shlex.quote(workspace)} fetch --depth=1 origin -- {shlex.quote(task['source']['ref'])}
+git -C {shlex.quote(workspace)} checkout --detach FETCH_HEAD
+cd {shlex.quote(workspace)}
+{exports}
+bash {shlex.quote(remote_script)} {args}
+"""
+        local_script = snapshot_dir / "run.sh"
+
+        def run_worker(worker: int) -> WorkerResult:
+            log = log_dir / f"worker-{worker}.log"
+            mkdir_rc = self._run_ssh(name, worker, f"mkdir -p {shlex.quote(remote_root)}", log)
+            if mkdir_rc:
+                return WorkerResult(worker, mkdir_rc, "TRANSPORT_OR_SETUP", str(log))
+            scp = self._run(self._scp_command(name, worker, local_script, remote_script))
+            if scp.returncode:
+                with log.open("a") as handle:
+                    handle.write((scp.stderr or "") + "\n")
+                return WorkerResult(worker, scp.returncode, "TRANSPORT_OR_SETUP", str(log))
+            rc = self._run_ssh(name, worker, command_script, log)
+            return WorkerResult(worker, rc, "OK" if rc == 0 else "NONZERO", str(log))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as executor:
+            results = list(executor.map(run_worker, selected))
+        serialized = {result.worker: asdict(result) for result in results}
+        if all(result.returncode == 0 for result in results):
+            return TaskResult("SUCCEEDED", "all workers exited successfully", serialized)
+        if self.node_is_gone(name):
+            return TaskResult("PREEMPTED", "TPU was preempted or removed during execution", serialized)
+        if any(result.kind == "TRANSPORT_OR_SETUP" or result.returncode == 255 for result in results):
+            return TaskResult("INFRA_ERROR", "worker transport failed while TPU remained allocated", serialized)
+        failed = [result.worker for result in results if result.returncode]
+        return TaskResult("TASK_FAILED", f"task exited nonzero on workers {failed}", serialized)

@@ -1,544 +1,287 @@
-<h1 align="center">Jobman v3</h1>
+<h1 align="center">Jobman v4</h1>
 
 <p align="center">
   <img src="figs/jobman_logo.png" alt="Jobman Logo" width="512"/>
 </p>
 
-Jobman v3 is a modular and extensible job management system for TPU VMs, featuring a powerful **queue mode** for managing large-scale experiment runs across preemptible TPUs.
+Jobman v4 is a small, local task queue for Google Cloud TPU VMs. Its data model has three parts:
+
+- A **task** describes source code and a script to run.
+- A **queue** describes reusable TPU capacity, one regional bucket mount, and
+  machine bootstrap scripts.
+- A **job** is an immutable submission of a task to a queue. Each retry is
+  recorded as a separate attempt.
+
+Jobman v4 intentionally does not manage Conda, Docker, evaluation shards,
+billing reports, or application-level checkpointing. Put those policies in
+bootstrap and task scripts where they can be tested with the workload.
 
 ## News
 
 - **2025-01-05**: v3 release with comprehensive queue mode for managing experiment queues across multiple TPUs.
 - **2025-08-28**: Added support for conda and venv as well as [unit tests](tests).
 - **2025-08-22**: Added quota and storage [viewer](https://github.com/Zephyr271828/jobman/blob/jobman-v2/GET_STARTED.md#profiling-commands).
+- **2026-08-03**: v4 dev updates.
 
-## Installation
+## Documentation versions
 
-In order to use Jobman, you need to make sure `gcloud` is available on your machine in the first place. You may refer to [the official doc](https://cloud.google.com/sdk/docs/install) to do so.
-Afterwards, also install `alpha` and `beta`:
+The original Jobman documentation is preserved in the
+[Jobman v3 archive](docs/v3/INDEX.md). This README documents the v4 interface.
+
+Plans for new features are in [Jobman v4 roadmap](ROADMAP.md).
+
+## Install
+
+Python 3.9 or newer and these external commands are required:
+
+- `gcloud` on the controller host and TPU workers
+- `tmux` on the controller host
+- `gcsfuse` on TPU workers; on Debian/Ubuntu images Jobman installs it from
+  Google's signed package repository when it is missing
+
 ```bash
-gcloud components install alpha beta
-```
-
-Login with your gcloud account:
-```bash
-gcloud auth login
-gcloud auth application-default login
-```
-
-Also make sure tmux has been installed:
-```bash
-tmux -V
-```
-If not, follow [tmux wiki](https://github.com/tmux/tmux/wiki/Installing) to install tmux.
-
-Lastly, build the jobman package from source:
-```bash
-python -m pip install --user --upgrade pip setuptools wheel
-python -m pip install --user -e .
-export PATH="$HOME/.local/bin:$PATH"
+python -m pip install -e .
 jobman --help
 ```
 
-### Quick Start
-First verify that Jobman can parse and display a queue without creating a TPU:
-```bash
-jobman queue config/test_jobman_tasks.yaml
-```
+State and immutable job snapshots live in
+`$XDG_STATE_HOME/jobman` or `~/.local/state/jobman`. Set
+`JOBMAN_STATE_DIR` to override that location, primarily for tests.
 
-Then submit a worker config:
-```bash
-jobman create config/test_jobman.yaml
-```
-Then check its status:
-```bash
-jobman list
-```
+Jobman prefixes durable job IDs, displayed task names, and generated TPU
+resource names with `remote.user`. A name that already has that prefix is left
+unchanged, so `alice-train` never becomes `alice-alice-train`.
 
-For debugging, run the created job in the foreground:
-```bash
-jobman run <job_id>
-```
+## Quick start
 
-## Get Started
-Before you start using Jobman (properly), be sure to go through [GET_STARTED.md](GET_STARTED.md). This is vital for you to proceed to run your own jobs.
+The complete example is under [`examples/v4`](examples/v4). Its
+[hands-on onboarding walkthrough](examples/v4/README.md) includes a zero-cloud
+local rehearsal and a facilitator talk track before the live TPU steps.
 
-## Overall Structure
-This section differs from the Get Started section as it explains briefly how Jobman works. Basically, each job is viewed as a data structure or a class by Jobman, with
-- life cycle, including queueing, running, idle, and dead managed by a centralized data structure `jobman`. Specifically, `jobman` creates and kills tmux sessions to manage the jobs in the backend.
-- corresponding tpus, ssh, gcsfuse, and environment config as attributes.
-- all logs saved to `jobs/<user_id>/<job_id>/logs`.
-
-### Caveats
-- Since jobs live as tmux sessions, it's suggested that you run this tool on some remote host instead of some local machine, since tmux sessions may die after you shut down your machine.
-- On the other hand, `jobman` lives as several local data files inside of `jobs/.jobman` and uses a lock to maintain the consistency. Therefore, please do not mess up with the files in `jobs/.jobman` unless you know what you're doing (if you cannot find `jobs/.jobman`, it's normal since it'll be created after you run your first job).
-
----
-
-## Queue Mode
-
-Queue mode allows multiple TPU workers to pick tasks from a shared queue instead of running fixed scripts. This is ideal for running many experiments across preemptible TPUs that may be interrupted at any time.
-
-### Why Queue Mode?
-
-- **Automatic task distribution**: Multiple TPUs automatically pick up the next available task
-- **Preemption resilience**: If a TPU is preempted, the task is released and picked up by another worker
-- **Retry on failure**: Failed tasks are automatically retried up to `max_retries` times
-- **Concurrent execution**: Run multiple instances of the same task with `max_jobs > 1`
-- **Zone-aware scheduling**: Tasks can be restricted to specific zones
-- **Task dependencies**: Tasks can depend on other tasks completing first
-
-### Queue Architecture
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        tasks.yaml                                │
-│  (defines repos, tasks grouped by accelerator)                   │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     tasks_state.yaml                             │
-│  (auto-generated: tracks done/running/history per task)          │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-          ┌───────────────────┼───────────────────┐
-          ▼                   ▼                   ▼
-    ┌──────────┐        ┌──────────┐        ┌──────────┐
-    │ Worker 1 │        │ Worker 2 │        │ Worker 3 │
-    │ (v6e-64) │        │ (v6e-64) │        │ (v6e-128)│
-    └──────────┘        └──────────┘        └──────────┘
-         │                   │                   │
-         └───────────────────┴───────────────────┘
-                             │
-                    Claim → Run → Release
-```
-
-### Setting Up Queue Mode
-
-#### Step 1: Create the Task Queue Configuration
-
-Create a `tasks.yaml` file that defines your repos and tasks:
+`queue.yaml` defines capacity and storage:
 
 ```yaml
-# queue_machines/tasks.yaml
-# State tracked in: tasks_state.yaml (same directory)
-# View status: jobman queue queue_machines/tasks.yaml
-
-repos:
-  myrepo: https://github.com/username/repo
-
-# Defaults applied to ALL tasks (override per-accelerator or per-task)
-defaults:
-  env: my_venv              # venv/conda environment name
-  repo: myrepo              # Default repo key
-  branch: main              # Default branch
-  workdir: myrepo           # Directory to clone into (~/<workdir>)
-  zone: us-central1-b       # Default zone for task matching
-  max_jobs: 1               # Max concurrent executions per task
-  max_retries: 3            # Retries before marking task as permanently failed
-
-# Tasks grouped by accelerator type
-accelerators:
-  v6e-64:
-    # Optional: override defaults for all tasks under this accelerator
-    # env: different_env
-    # max_jobs: 2
-    tasks:
-      - id: train-model-seed42
-        run: bash train/run_seed42.sh
-
-      - id: train-model-seed43
-        run: bash train/run_seed43.sh
-
-      - id: eval-model-seed42
-        run: bash eval/run_eval.sh
-        depends_on: train-model-seed42  # Wait for training to complete
-
-  v6e-128:
-    tasks:
-      - id: train-large-model
-        run: bash train/run_large.sh
-        max_jobs: 2           # Allow 2 TPUs to run this concurrently
-        zone: us-east5-b      # Override zone for this specific task
-```
-
-#### Step 2: Create Queue Worker Configuration
-
-Create a worker config that enables queue mode:
-
-```yaml
-# queue_machines/worker_v6e64.yaml
-
-job:
-  name: myproject-qw-${tpu.accelerator}  # Auto-suffixed with worker_num
-  env_type: venv
-  loop: true                              # Auto-restart on preemption
-  remote_user: your_username
-
-  # Environment variables exported before EACH task
-  environment:
-    BUCKET_NAME: ${gcsfuse.bucket_name}
-    TPU_PREFIX: ${tpu.name}
-
-  # Queue configuration
-  queue:
-    enabled: true
-    config: queue_machines/tasks.yaml
-
-    # Prefix scripts run ONCE when TPU is ready (before any task)
-    prefix:
-      - name: "gcloud-setup"
-        workers: 0              # Run only on worker 0
-        # workers: "all"        # Or run on all workers
-        # required: true        # If true, job stops if prefix fails
-        run: |
-          echo "Setting up gcloud..."
-          gcloud config set project my-project
-          gcloud config set compute/zone ${tpu.zone}
-
+version: 4
+name: v5p64-spot
+capacity: 1
+idle_timeout: 10m
 tpu:
-  allocation_mode: "queued-resources"
-  accelerator: v6e-64
-  name: myproject-qw-${tpu.accelerator}
-  zone: us-central1-b
-  version: v2-alpha-tpuv6e
-  pricing: spot
-  tags: ["jobman", "queue-worker"]
-
-gcsfuse:
-  bucket_name: my-bucket
-  mount_path: /home/username/gcs
-
-ssh:
-  private_key: ~/.ssh/my_key
-  identities:
-    - private_key: ~/.ssh/my_key
-      public_key: ~/.ssh/my_key.pub
-      config_entry: |
-        Host 10.* 34.* 35.*
-          IdentityFile ~/.ssh/my_key
-          IdentitiesOnly yes
-
-venv:
-  name: my_venv
-  requirements_file: assets/requirements.txt
-  python: "python3.10"
+  zone: us-central1-a
+  accelerator: v5p-64
+  runtime_version: v2-alpha-tpuv5
+  spot: true
+storage:
+  bucket: my-us-central1-bucket
+  mount: /home/alice/bucket
+remote:
+  user: alice
+  ssh_key: ~/.ssh/google_compute_engine
+  files: []
+environment: {}
+bootstrap:
+  - script: setup/environment.sh
+    workers: all
 ```
 
-#### Step 3: Create and Run Queue Workers
-
-```bash
-# Create multiple queue workers (they auto-assign unique worker_num)
-jobman create queue_machines/worker_v6e64.yaml
-jobman create queue_machines/worker_v6e64.yaml
-jobman create queue_machines/worker_v6e64.yaml
-```
-
-Each worker will:
-1. Request a TPU (via queued-resources)
-2. Run setup (SSH, gcsfuse, venv)
-3. Run prefix scripts once
-4. Loop: claim task → clone repo → run command → release task → repeat
-
-### Queue Commands
-
-```bash
-# View queue status (shows all tasks, their state, running jobs)
-jobman queue queue_machines/tasks.yaml
-
-# Reset a specific task (mark as not done, clear running)
-jobman queue queue_machines/tasks.yaml --reset <task_id>
-
-# Reset ALL tasks
-jobman queue queue_machines/tasks.yaml --reset-all
-
-# Reset only failed tasks (so they retry)
-jobman queue queue_machines/tasks.yaml --reset-failed
-
-# Mark a task as priority (will be picked up first)
-jobman queue queue_machines/tasks.yaml --prioritize <task_id>
-
-# Show completed tasks, including hidden completed tasks
-jobman queue queue_machines/tasks.yaml --done
-
-# Clean up stale running entries (for crashed jobs)
-jobman queue queue_machines/tasks.yaml --cleanup
-
-# View details of a specific task
-jobman queue queue_machines/tasks.yaml --task <task_id>
-```
-
-Run `jobman queue --help` to see the exact options supported by the installed
-version.
-
-### Queue Worker Commands
-
-```bash
-# Requeue a job (release current task, restart to pick new one)
-jobman requeue <job_id>
-
-# Reboot with force to re-run prefix scripts
-jobman reboot <job_id> --force-prefix
-
-# Reboot with force to re-run ALL setup (SSH, gcsfuse, venv, prefix)
-jobman reboot <job_id> --force
-```
-
-### Task Configuration Reference
-
-Each task supports the following fields:
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `id` | string | required | Unique task identifier |
-| `run` | string | required | Shell command to execute |
-| `repo` | string | from defaults | Repository key (defined in `repos:`) |
-| `branch` | string | "main" | Git branch to checkout |
-| `workdir` | string | repo key | Directory name for clone (`~/<workdir>`) |
-| `env` | string | from defaults | venv/conda environment name |
-| `zone` | string | from defaults | Restrict task to specific zone |
-| `max_jobs` | int | 1 | Max concurrent executions |
-| `max_retries` | int | 3 | Retries before permanent failure |
-| `depends_on` | string/list | none | Task ID(s) that must complete first |
-| `workers` | int/list/"all" | [0] | Which TPU workers run the command |
-| `hide` | bool | false | Hide from default queue view |
-
-### Task State File
-
-The state file (`tasks_state.yaml`) is auto-generated and tracks:
+Each task is a small YAML file beside its run script:
 
 ```yaml
+version: 4
+name: hello-tpu
+retry_for: 24h
+source:
+  repo: https://github.com/example/workload.git
+  ref: main
+environment:
+  MESSAGE: hello
+run:
+  script: run.sh
+  args: []
+  workers: [0]
+```
+
+Tasks that retain TPU capacity while a controller-host workload manages the
+pod can add an optional `controller` component:
+
+```yaml
+controller:
+  script: evaluate.sh
+  args: []
+  restart: on-failure       # never, on-failure, or always
+  restart_delay: 30s
+  max_restarts: null        # null retries for the lifetime of the remote task
+```
+
+The controller script is copied into the job's immutable input snapshot and
+starts only after TPU provisioning and preparation have completed and the job
+attempt is `RUNNING`. It receives the normal runtime environment plus
+`JOBMAN_QUEUE_NAME`, `JOBMAN_STATE_DIR`, and `JOBMAN_SNAPSHOT_DIR`. Its output
+is stored as `controller.log` in the attempt, so `jobman logs JOB_ID` shows it
+alongside per-worker logs. `jobman status` reports the component's `PENDING`,
+`RUNNING`, `RESTART_WAIT`, `SUCCEEDED`, `FAILED`, `STOPPED`, or `INTERRUPTED`
+state.
+
+The controller component does not decide the remote task's outcome. This is
+useful for persistent capacity holds: a failed evaluation can restart without
+ending the hold, while a successful evaluation can remain complete until the
+hold is deliberately released. When the remote task ends, Jobman terminates
+the controller process group before finishing the attempt.
+
+Submit one task or a manifest:
+
+```bash
+jobman submit examples/v4/tasks/hello/task.yaml --queue examples/v4/queue.yaml
+jobman submit examples/v4/manifest.yaml --queue examples/v4/queue.yaml
+jobman status
+jobman instance
+jobman clean JOB_ID [JOB_ID ...]
+jobman logs JOB_ID --follow
+jobman cancel JOB_ID
+jobman requeue JOB_ID
+jobman queue status v5p64-spot
+```
+
+`jobman clean` archives terminal jobs so they no longer appear in the default
+status view; it preserves their attempts, logs, and immutable input snapshots.
+Use `jobman clean --all [--queue QUEUE]` for bulk cleanup and
+`jobman status --all` to include archived jobs.
+
+`jobman status` groups jobs by queue and summarizes their states before showing
+an aligned, terminal-width-aware table. Its progress counters partition jobs
+into `correct` (`SUCCEEDED`), `running` (`RUNNING`), and `left` (all remaining
+states). `jobman instance [--queue QUEUE]`
+lists currently allocated TPU resource slots and the active job assigned to
+each one. Add `--all` to include inactive, errored, and absent slots as well.
+
+During dispatch, `PROVISIONING` means Jobman is waiting for TPU VM capacity.
+Once the VM reports ready, the job changes to `PREPARING` while Jobman verifies
+the bucket mount and runs queue bootstrap steps. Per-worker work runs in
+parallel, with a barrier between mount, staged-file, and ordered bootstrap-step
+phases. It changes to `RUNNING` only when a task attempt starts.
+
+Submission starts the queue supervisor if needed. The queue provisions only
+when runnable work exists, reuses healthy capacity, and deletes an idle TPU
+after `idle_timeout`. To stop the idle TPU:
+
+```bash
+jobman queue stop v5p64-spot
+```
+
+To start the queue supervisor directly in your terminal instead of a detached background process, use `jobman queue start queue.yaml --foreground`.
+
+## Manifests and dependencies
+
+A manifest is a one-level list of task files. Dependencies may refer only to
+IDs in that same manifest; recursive manifests and general cross-submission
+DAGs are deliberately unsupported.
+
+```yaml
+version: 4
 tasks:
-  train-model-seed42:
-    done: true                    # Task completed successfully
-    running: []                   # Currently running instances
-    run_count: 2                  # Total run attempts
-    fail_count: 0                 # Consecutive failures (resets on success)
-    history:
-      - job_id: '000045'
-        started: '2025-01-15T08:00:00'
-        ended: '2025-01-15T08:45:00'
-        status: interrupted       # TPU was preempted
-      - job_id: '000047'
-        started: '2025-01-15T09:00:00'
-        ended: '2025-01-15T14:30:00'
-        status: completed
-
-  train-model-seed43:
-    done: false
-    running:
-      - job_id: '000048'
-        started: '2025-01-15T14:35:00'
-    run_count: 1
-    history: []
+  - id: smoke
+    file: tasks/smoke/task.yaml
+  - id: full
+    file: tasks/full/task.yaml
+    needs: [smoke]
 ```
 
-**Status values:**
-- `completed`: Task finished successfully (exit code 0)
-- `failed`: Task errored (non-zero exit code, counts toward max_retries)
-- `interrupted`: TPU preempted or job stopped (does not count as failure)
-- `stale_cleanup`: Cleaned up from crashed job
+If a prerequisite fails or is cancelled, its dependent tasks become `BLOCKED`.
 
-### Task Logs
+## Retry and failure semantics
 
-Task logs are organized by task ID:
+Every task must declare `retry_for` using `s`, `m`, `h`, or `d`. Note that the clock
+starts when the scheduler first dispatches the job, *i.e.*, times spent in provisioning, execution, retry backoff, and
+preemption recovery consume the budget.
 
-```
-jobs/tasks/
-├── train-model-seed42/
-│   ├── run_001_job000045_worker_0.log    # First run, worker 0 output
-│   ├── run_001_job000045_meta.yaml       # Run metadata
-│   ├── run_002_job000047_worker_0.log    # Second run
-│   └── run_002_job000047_meta.yaml
-├── train-model-seed43/
-│   └── ...
-└── hide/                                  # Hidden tasks (hide: true)
-    └── ...
-```
+During task failures or confirmed preemptions, Jobman uses exponential backoff from roughly
+30 seconds to 10 minutes. No new attempt starts after the deadline, but running attempt won't be killed.
 
-### Testing A Queue Worker Safely
+### When a job `FAILED`
 
-Before running a real experiment, use a hidden smoke task. This checks the queue
-claim/release path without spending much TPU time:
-
-```yaml
-accelerators:
-  v5p-16:
-    tasks:
-      - id: smoke-env
-        hide: true
-        workers: [0]
-        run: |
-          echo "TPU_NAME=$TPU_NAME"
-          echo "NUM_HOSTS=$NUM_HOSTS"
-          "$VENV_PYTHON" -c "import jax, vllm, lmms_eval; print('env ok')"
-```
-
-Then reset and watch it:
+`RETRY_WAIT` means Jobman will create another attempt automatically while the queue supervisor is running and the task's `retry_for` deadline has not
+expired. Check the job, its latest attempt log, and the queue supervisor with:
 
 ```bash
-jobman queue config/test_jobman_tasks.yaml --reset smoke-env
-jobman reboot <job_id> --force-prefix
-tail -f jobs/<user>/<job_id>/logs/job.log
+jobman status JOB_ID
+jobman logs JOB_ID
+jobman queue status QUEUE_NAME
 ```
 
-For multi-host eval launchers that fan out internally, keep the Jobman task on
-worker 0:
-
-```yaml
-workers: [0]
-```
-
-### Advanced: GCSFuse Caching
-
-For data-intensive workloads, configure gcsfuse caching with a RAM disk:
-
-```yaml
-gcsfuse:
-  bucket_name: my-bucket
-  mount_path: /home/user/gcs-checkpoint  # No cache for checkpoints
-
-  extra_mounts:
-    # Same bucket for cached mount
-    - mount_path: /home/user/gcs-data
-      cache:
-        dir: /mnt/ramdisk
-        metadata_ttl_secs: -1            # Never expire metadata
-        stat_cache_max_size_mb: -1       # Unlimited stat cache
-        type_cache_max_size_mb: -1       # Unlimited type cache
-        file_cache_max_size_mb: 550000   # 550GB file cache
-        cache_file_for_range_read: true
-        enable_parallel_downloads: true
-        # Create ramdisk before mounting
-        prefix: |
-          sudo mkdir -p /mnt/ramdisk
-          if ! mountpoint -q /mnt/ramdisk; then
-              sudo mount -t tmpfs -o size=550G tmpfs /mnt/ramdisk
-          fi
-```
-
-### Switching Between Queue and Fixed Script Mode
-
-To switch a job from queue mode to a fixed script:
-
-1. Edit the worker config: set `queue.enabled: false` or remove the `queue` section
-2. Add a `command` section with your script
-3. Run `jobman reboot <job_id>`
-
-```yaml
-job:
-  name: my-job
-  queue:
-    enabled: false    # Disable queue mode
-
-command:
-  cmd: |
-    echo "Running fixed script"
-    python train.py
-  workers: [0]        # Or "all" for all workers
-```
-
----
-
-## Standard Job Commands
+`FAILED` is terminal. It indicates that the retry window expired or that Jobman
+encountered a permanent error, such as invalid configuration or authorization.
+After verifying that the original immutable task snapshot is still the workload
+you want to run, it can be placed back on the same queue with a fresh retry
+window:
 
 ```bash
-# Create and start a job
-jobman create <config.yaml>
-
-# List all jobs with status
-jobman list
-
-# Run job in foreground (for debugging)
-jobman run <job_id>
-jobman run <job_id> --force          # Force re-run all setup
-jobman run <job_id> --force-prefix   # Force re-run prefix only
-
-# SSH into job's TPU VM (worker 0)
-jobman ssh <job_id>
-
-# Resume a stopped job
-jobman resume <job_id>
-
-# Stop job (kills tmux session)
-jobman stop <job_id>
-
-# Reboot job (stop + resume)
-jobman reboot <job_id>
-
-# Delete job (stop + delete TPU)
-jobman delete <job_id>
-
-# Clean job (delete + remove logs)
-jobman clean <job_id>
+jobman requeue JOB_ID
 ```
 
-### Profiling Commands
+Only `FAILED`, `BLOCKED`, and `CANCELLED` jobs are requeueable. The command:
+
+- retains the job ID, immutable input snapshot, attempt records, logs, and next
+  attempt number;
+- resets the retry clock so `retry_for` starts again on the next dispatch;
+- returns jobs with unmet dependencies to `WAITING` and unarchives cleaned jobs;
+- does not requeue active, already scheduled, or successful jobs; and
+- does not start or repair a stopped or errored queue.
+
+If the task snapshot itself must change, submit the corrected task instead. This
+creates a new job ID and preserves the failed job unchanged:
 
 ```bash
-jobman quota    # View TPU quota usage
-jobman storage  # View GCS storage usage
-jobman billing  # View billing report
+jobman submit path/to/task.yaml --queue path/to/queue.yaml
 ```
 
----
+- Jobman v4 preserves the failed job, attempts, and logs.
+- Do not use `clean` to retry a job; `clean` only hides terminal jobs from the default status view.
+- Requeue blocked dependents explicitly after requeueing their failed
+  prerequisites; they remain `WAITING` until those prerequisites succeed.
 
-## Other Resources
+While a remote command is running, Jobman polls the TPU control plane every 30
+seconds. If the VM becomes terminal, Jobman stops the local `gcloud`/SSH process
+group immediately so `gcloud`'s own reconnect loop cannot leave the attempt
+stuck in `RUNNING`. It then applies the same state-aware classification used
+when SSH exits on its own:
 
-### TPU Intro
-Boya Zeng has created [a comprehensive guide](https://github.com/boyazeng/tpu_intro) covering various problems and tips when using tpus. You can find the answers to most of the problems you may have regarding TPUs. This project also provides [a simple job management script](https://github.com/boyazeng/tpu_intro/tree/main/job_management).
+| Event                                                        | Classification  | Result                                        |
+| --------------------------------------------------------------| -----------------| -----------------------------------------------|
+| SSH fails and TPU is confirmed gone, suspended, or preempted | `PREEMPTED`     | Retry with replacement capacity               |
+| SSH fails but TPU still exists—or its state is uncertain     | `INFRA_ERROR`   | Retry as transient infrastructure trouble     |
+| Task exits nonzero while TPU remains healthy                 | `TASK_FAILED`   | Retry as a workload failure                   |
+| Configuration, permission, bucket, or bootstrap error        | Permanent error | Job becomes terminal and queue enters `ERROR` |
 
-### Ultra Create TPU
-The design concept of Jobman is somewhat complex, but it aims to provide the easiest user interface s.t. users unfamiliar with TPUs can quickly get started.
-For a simpler setup tool, you may refer to [`other_resources/ultra_create_tpu.sh`](other_resources/ultra_create_tpu.sh) by Peter Tong.
+In contrast, v3 will transition to `interrupted` state and keep retrying on a preempted instance.
 
-### Slack Chatbot
-Boyang Zheng has also developed a brilliant Slack Chatbot that 1) automatically deletes dead tpu vms 2) profiles daily usage and sends to their Slack Channel. You may refer to it at [`other_resources/slack_chatbot`](other_resources/slack_chatbot).
 
----
+## Storage safety
 
-## FAQ
+Before provisioning, Jobman reads bucket metadata and requires:
 
-1. **Q:** I ran `jobman create <config_path>` but nothing happens. What should I do?
-   **A:** Under the hood, `jobman create` creates the job directory and starts the job process with tmux in the backend. If the job process fails, it fails silently since it's in tmux.
-   The first debugging step is to run `jobman run <job_id>` where `<job_id>` is the id of the job you just created. This will run the job in the front end.
+- `locationType: region`
+- bucket `location` exactly equal to the region containing the TPU zone
 
-2. **Q:** How do I see which task a queue worker is running?
-   **A:** Run `jobman queue <tasks.yaml>` to see the queue status. The "running" column shows which job IDs are currently running each task.
+Dual-region and multi-region buckets are rejected. On every worker, Jobman
+also rejects an occupied mount path unless its source is the configured bucket
+and verifies the source again after mounting.
 
-3. **Q:** A task keeps failing. How do I debug?
-   **A:** Check the task logs in `jobs/tasks/<task_id>/`. Each run has its own log file with full command output.
+## Runtime environment
 
-4. **Q:** My queue worker is stuck not picking up tasks.
-   **A:**
-   - Check that the worker's accelerator matches tasks in the queue
-   - Check zone matching if tasks have specific zones
-   - Run `jobman queue <tasks.yaml> --cleanup` to clear stale entries
-   - Check `jobman run <job_id>` for errors
+Queue environment values are applied first and task values override them.
+Values are literal YAML scalars; `${...}` is never interpolated by Jobman.
+These variables are injected for each attempt and cannot be supplied by config:
 
-5. **Q:** How do I run the same task on multiple TPUs simultaneously?
-   **A:** Set `max_jobs: N` on the task to allow N concurrent executions.
+- `JOB_ID`
+- `ATTEMPT`
+- `TPU_NAME`
+- `TPU_ZONE`
+- `TPU_WORKER_COUNT`
+- `BUCKET_MOUNT`
 
-6. **Q:** `pip install -e .` says the build backend is missing the
-   `build_editable` hook. What should I do?
-   **A:** Upgrade the local packaging tools and retry:
-   ```bash
-   python -m pip install --user --upgrade pip setuptools wheel
-   python -m pip install --user -e .
-   ```
+Task and bootstrap paths resolve relative to their declaring YAML files. At submission, the task YAML and run script are copied into the immutable job
+snapshot, so later edits do not change queued work.
 
-7. **Q:** A profiler dependency crashes with an OpenSSL error before my queue
-   command runs. What should I do?
-   **A:** Queue/list/create commands should not need profiler imports. The CLI
-   imports billing/quota/storage profilers lazily, only when you run the
-   profiler commands. If you hit this while running `jobman quota`,
-   `jobman storage`, or `jobman billing`, repair the local Google/OpenSSL Python
-   dependencies or run those profiler commands from a cleaner Python env.
+## Legacy migration
 
----
-
-## Contributions & Feedback
-- If you have any issues with this project or want to contribute to it, please first open an issue in the `Issues` section. This will be of great help to the maintenance of this project!
-- You may also contact Yufeng Xu [yx3038@nyu.edu](mailto:yx3038@nyu.edu) for further communication.
-- Also, if you would like to contribute to this project, please refer to [CONTRIBUTING.md](CONTRIBUTING.md).
+See [MIGRATION.md](MIGRATION.md). Migration reads legacy files without
+modifying them and never starts a queue or changes existing TPU resources.

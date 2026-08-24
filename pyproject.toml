@@ -5,27 +5,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jobman"
-version = "0.1.0"
-description = "JOBMAN - TPU job manager"
+version = "4.0.0"
+description = "A small task queue for Google Cloud TPU jobs"
 authors = [{ name = "Yufeng Xu" }]
 requires-python = ">=3.9"
 dependencies = [
-    "click", 
-    "db-dtypes",
-    "fastapi",
-    "gcloud",
-    "google-api-python-client", 
-    "google-auth",
-    "google-cloud-bigquery",
-    "google-cloud-storage",
-    "hydra-core", 
-    "omegaconf", 
-    "pydantic",
-    "streamlit",
-    "tabulate", 
-    "tqdm", 
-    "uvicorn",
-    "yaspin"
+    "click>=8.1",
+    "pydantic>=2.7,<3",
+    "PyYAML>=6,<7",
 ]
 
 [project.scripts]

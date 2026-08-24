@@ -1,0 +1,13 @@
+version: 4
+name: full-example
+retry_for: 24h
+
+source:
+  repo: https://github.com/example/workload.git
+  ref: main
+
+environment: {}
+run:
+  script: run.sh
+  args: []
+  workers: [0]

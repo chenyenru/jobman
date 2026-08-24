@@ -1,0 +1,7 @@
+version: 4
+tasks:
+  - id: hello
+    file: tasks/hello/task.yaml
+  - id: full
+    file: tasks/full/task.yaml
+    needs: [hello]
