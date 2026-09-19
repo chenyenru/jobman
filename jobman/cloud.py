@@ -148,7 +148,7 @@ class CloudRuntime:
         result = self._run(
             [
                 "gcloud", "compute", "tpus", "queued-resources", "describe", name,
-                "--zone", self.config.tpu.zone, "--format=value(state)", *self._project_args(),
+                "--zone", self.config.tpu.zone, "--format=value(state.state)", *self._project_args(),
             ]
         )
         if result.returncode:
@@ -158,11 +158,7 @@ class CloudRuntime:
             if any(marker in text for marker in self._PERMANENT_MARKERS):
                 raise PermanentCloudError(text.strip())
             return "UNKNOWN"
-        raw = (result.stdout or "").strip()
-        for part in raw.split(";"):
-            if part.strip().startswith("state="):
-                return part.split("=", 1)[1].strip().upper()
-        return raw.upper() or "NOT_FOUND"
+        return (result.stdout or "").strip().upper() or "NOT_FOUND"
 
     def node_is_gone(self, name: str) -> bool:
         vm = self._vm_state(name)
@@ -170,6 +166,14 @@ class CloudRuntime:
             qr = self._qr_state(name)
             return qr in {"FAILED", "SUSPENDED", "NOT_FOUND"} or vm != "NOT_FOUND"
         return False
+
+    def node_is_ready(self, name: str) -> bool:
+        """Return whether the TPU VM is currently able to accept work."""
+        return self._vm_state(name) in {"READY", "ACTIVE"}
+
+    def resource_states(self, name: str) -> tuple[str, str]:
+        """Return fresh TPU VM and queued-resource control-plane states."""
+        return self._vm_state(name), self._qr_state(name)
 
     def ensure_ready(self, name: str, *, deadline: float, poll_interval: float = 30, should_stop=None) -> None:
         while time.time() < deadline:
@@ -206,7 +210,38 @@ class CloudRuntime:
             time.sleep(min(poll_interval, max(0, deadline - time.time())))
         raise ProvisionTimeout(f"TPU {name} was not ready before the job retry deadline")
 
+    def request_capacity(self, name: str) -> None:
+        """Create one exactly-absent queued resource without waiting or cleanup."""
+        vm, qr = self.resource_states(name)
+        if (vm, qr) != ("NOT_FOUND", "NOT_FOUND"):
+            raise CloudError(
+                f"refusing capacity request for {name}: VM={vm}, queued-resource={qr}"
+            )
+        command = [
+            "gcloud", "compute", "tpus", "queued-resources", "create", name,
+            "--node-id", name, "--zone", self.config.tpu.zone,
+            "--accelerator-type", self.config.tpu.accelerator,
+            "--runtime-version", self.config.tpu.runtime_version,
+            "--quiet", *self._project_args(),
+        ]
+        if self.config.tpu.spot:
+            command.append("--spot")
+        result = self._run(command)
+        if result.returncode:
+            detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+            lowered = detail.lower()
+            error_type = PermanentCloudError if any(
+                marker in lowered for marker in self._PERMANENT_MARKERS
+            ) else CloudError
+            raise error_type(detail or "queued-resource creation failed")
+
     def delete(self, name: str) -> None:
+        """Reconcile both resources; a failed operation is not proof of presence.
+
+        In particular, a VM delete can abort after failed creation even though
+        the VM disappears. Still clean up the queued resource, then require
+        fresh NOT_FOUND observations for both before releasing the slot.
+        """
         commands = [
             [
                 "gcloud", "alpha", "compute", "tpus", "tpu-vm", "delete", name,
@@ -217,16 +252,24 @@ class CloudRuntime:
                 "--zone", self.config.tpu.zone, "--quiet", *self._project_args(),
             ],
         ]
-        for command in commands:
+        errors = []
+        for command, state in zip(commands, (self._vm_state, self._qr_state)):
+            if state(name) == "NOT_FOUND":
+                continue
             result = self._run(command)
             if result.returncode:
                 detail = ((result.stderr or "") + (result.stdout or "")).strip()
                 lowered = detail.lower()
-                if not any(marker in lowered for marker in ("not_found", "was not found")):
-                    error_type = PermanentCloudError if any(
-                        marker in lowered for marker in self._PERMANENT_MARKERS
-                    ) else CloudError
-                    raise error_type(detail or f"could not delete TPU resource {name}")
+                if any(marker in lowered for marker in self._PERMANENT_MARKERS):
+                    raise PermanentCloudError(detail)
+                errors.append(detail or f"could not delete TPU resource {name}")
+        vm, qr = self._vm_state(name), self._qr_state(name)
+        if vm != "NOT_FOUND" or qr != "NOT_FOUND":
+            detail = "; ".join(errors)
+            raise CloudError(
+                f"cleanup incomplete for {name}: VM={vm}, queued-resource={qr}"
+                + (f"; {detail}" if detail else "")
+            )
 
     def _ssh_command(self, name: str, worker: int, script: str) -> list[str]:
         command = [
@@ -474,6 +517,17 @@ mountpoint -q "$mount_path"
         for index, (step, source) in enumerate(zip(self.config.bootstrap, self.queue.bootstrap_scripts)):
             selected = list(range(self.num_workers)) if step.workers == "all" else step.workers
             remote_path = f"/tmp/jobman-bootstrap-{index}.sh"
+            runtime_env = {
+                **{key: str(value) for key, value in self.config.environment.items()},
+                "TPU_NAME": name,
+                "TPU_ZONE": self.config.tpu.zone,
+                "TPU_WORKER_COUNT": str(self.num_workers),
+                "BUCKET_MOUNT": self.config.storage.mount,
+                "JOBMAN_QUEUE_NAME": self.config.name,
+            }
+            exports = "\n".join(
+                f"export {key}={shlex.quote(value)}" for key, value in runtime_env.items()
+            )
 
             def run_bootstrap_step(worker):
                 result = self._run(self._scp_command(name, worker, source, remote_path))
@@ -485,7 +539,7 @@ mountpoint -q "$mount_path"
                 returncode = self._run_ssh(
                     name,
                     worker,
-                    f"chmod 0700 {remote_path} && bash {remote_path}",
+                    f"{exports}\nchmod 0700 {remote_path}\nbash {remote_path}",
                     log,
                 )
                 if returncode:
@@ -539,19 +593,28 @@ mountpoint -q "$mount_path"
             "TPU_ZONE": self.config.tpu.zone,
             "TPU_WORKER_COUNT": str(self.num_workers),
             "BUCKET_MOUNT": self.config.storage.mount,
+            "JOBMAN_QUEUE_NAME": self.config.name,
         }
         exports = "\n".join(f"export {key}={shlex.quote(value)}" for key, value in runtime_env.items())
         args = " ".join(shlex.quote(str(value)) for value in task["run"].get("args", []))
         remote_root = f"/home/{self.config.remote.user}/.local/state/jobman/jobs/{job_id}/attempt-{attempt}"
         remote_script = f"{remote_root}/run.sh"
         workspace = f"{remote_root}/source"
+        source = task["source"]
+        if source.get("mode") == "preinstalled":
+            # The snapshotted workload script validates its region-local
+            # runtime. Do not clone a placeholder repository or delete files
+            # belonging to that preinstalled runtime.
+            prepare_source = f"mkdir -p {shlex.quote(workspace)}"
+        else:
+            prepare_source = f"""rm -rf {shlex.quote(workspace)}
+git clone --no-checkout -- {shlex.quote(source['repo'])} {shlex.quote(workspace)}
+git -C {shlex.quote(workspace)} fetch --depth=1 origin -- {shlex.quote(source['ref'])}
+git -C {shlex.quote(workspace)} checkout --detach FETCH_HEAD"""
         command_script = f"""
 set -euo pipefail
 mkdir -p {shlex.quote(remote_root)}
-rm -rf {shlex.quote(workspace)}
-git clone --no-checkout -- {shlex.quote(task['source']['repo'])} {shlex.quote(workspace)}
-git -C {shlex.quote(workspace)} fetch --depth=1 origin -- {shlex.quote(task['source']['ref'])}
-git -C {shlex.quote(workspace)} checkout --detach FETCH_HEAD
+{prepare_source}
 cd {shlex.quote(workspace)}
 {exports}
 bash {shlex.quote(remote_script)} {args}

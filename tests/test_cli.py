@@ -6,6 +6,57 @@ from jobman.cli import cli
 from jobman.database import Database
 
 
+def test_submit_accepts_repeated_eligible_queues(monkeypatch, tmp_path):
+    task = tmp_path / "task.yaml"
+    queue_a = tmp_path / "queue-a.yaml"
+    queue_b = tmp_path / "queue-b.yaml"
+    for path in (task, queue_a, queue_b):
+        path.write_text("version: 4\n")
+    captured = {}
+
+    def fake_submit(task_path, queue_paths):
+        captured["task"] = task_path
+        captured["queues"] = queue_paths
+        return ["test-j-portable"]
+
+    monkeypatch.setattr("jobman.cli.submit_jobs", fake_submit)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "submit",
+            str(task),
+            "--queue",
+            str(queue_a),
+            "--queue",
+            str(queue_b),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert result.output.strip() == "test-j-portable"
+    assert captured["task"] == task
+    assert captured["queues"] == (queue_a, queue_b)
+
+
+def test_hidden_supervisor_passes_adopt_existing(monkeypatch, tmp_path):
+    queue_path = tmp_path / "queue.yaml"
+    queue_path.write_text("version: 4\n")
+    captured = {}
+
+    def fake_run_supervisor(path, *, adopt_existing=False):
+        captured["path"] = path
+        captured["adopt_existing"] = adopt_existing
+        return 0
+
+    monkeypatch.setattr("jobman.supervisor.run_supervisor", fake_run_supervisor)
+    result = CliRunner().invoke(
+        cli, ["_supervise", str(queue_path), "--adopt-existing"]
+    )
+
+    assert result.exit_code == 0
+    assert captured == {"path": str(queue_path), "adopt_existing": True}
+
+
 def test_requeue_command_resets_job_and_warns_for_stopped_queue(monkeypatch, tmp_path):
     monkeypatch.setenv("JOBMAN_STATE_DIR", str(tmp_path))
     database = Database()

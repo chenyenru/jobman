@@ -180,6 +180,14 @@ injected by Jobman rather than hard-coded in the task.
 
 ## 5. Demonstrate a dependency
 
+For a workload whose runtime is already installed on the worker, a task can
+explicitly set `source: {mode: preinstalled}` instead of a Git repository and
+ref. Jobman still snapshots and runs the task script, but does not clone or
+remove source files. The script must validate the installed runtime, artifact
+identity, device availability, and region before doing work. This mode does
+not install missing code or grant access to private sources. Existing queue
+supervisors must load a Jobman version supporting this mode before submission.
+
 Only after the single-task run succeeds, submit the manifest:
 
 ```bash

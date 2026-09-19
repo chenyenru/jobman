@@ -1,0 +1,12 @@
+[Unit]
+Description=Local Jobman TPU control-board dashboard
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/jobman board serve --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

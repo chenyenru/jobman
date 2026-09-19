@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh current workload activity after each 30-second pause
+
+[Timer]
+OnActiveSec=2s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+Unit=jobman-board-activity.service
+
+[Install]
+WantedBy=timers.target

@@ -68,6 +68,98 @@ def test_provisioning_can_be_cancelled_without_cloud_mutation(tmp_path):
         CloudRuntime(queue).ensure_ready("tpu", deadline=10**20, should_stop=lambda: True)
 
 
+@pytest.mark.parametrize("state", ["WAITING_FOR_RESOURCES", "SUSPENDED", "FAILED"])
+def test_queued_resource_state_reads_nested_gcp_state(tmp_path, state):
+    runtime = CloudRuntime(load_queue(write_queue(tmp_path)))
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=f"{state}\n", stderr="")
+
+    runtime._run = run
+
+    assert runtime._qr_state("tpu") == state
+    assert "--format=value(state.state)" in commands[0]
+
+
+class DeleteRuntime(CloudRuntime):
+    def __init__(self, queue, vm_states, qr_states, failures=None):
+        super().__init__(queue)
+        self.vm_states = iter(vm_states)
+        self.qr_states = iter(qr_states)
+        self.failures = failures or {}
+        self.deleted = []
+
+    def _vm_state(self, name):
+        return next(self.vm_states)
+
+    def _qr_state(self, name):
+        return next(self.qr_states)
+
+    def _run(self, command, **kwargs):
+        kind = "vm" if "tpu-vm" in command else "qr"
+        assert "delete" in command
+        self.deleted.append(kind)
+        error = self.failures.get(kind, "")
+        return subprocess.CompletedProcess(command, int(bool(error)), stdout="", stderr=error)
+
+
+def test_delete_reconciles_failed_creation_and_still_cleans_queued_resource(tmp_path):
+    runtime = DeleteRuntime(
+        load_queue(write_queue(tmp_path)),
+        ["CREATING", "NOT_FOUND"], ["FAILED", "NOT_FOUND"],
+        {"vm": "Operation was aborted since resource creation failed"},
+    )
+    runtime.delete("tpu")
+    assert runtime.deleted == ["vm", "qr"]
+
+
+def test_delete_already_absent_is_idempotent(tmp_path):
+    runtime = DeleteRuntime(
+        load_queue(write_queue(tmp_path)),
+        ["NOT_FOUND", "NOT_FOUND"], ["NOT_FOUND", "NOT_FOUND"],
+    )
+    runtime.delete("tpu")
+    assert runtime.deleted == []
+
+
+@pytest.mark.parametrize("remaining", ["CREATING", "PREEMPTED", "UNKNOWN"])
+@pytest.mark.parametrize("kind", ["vm", "qr"])
+@pytest.mark.parametrize("delete_error", ["", "NOT_FOUND", "Operation was aborted since resource creation failed"])
+def test_delete_requires_confirmed_absence_of_both_resources(tmp_path, remaining, kind, delete_error):
+    runtime = DeleteRuntime(
+        load_queue(write_queue(tmp_path)),
+        ["CREATING", remaining if kind == "vm" else "NOT_FOUND"],
+        ["FAILED", remaining if kind == "qr" else "NOT_FOUND"],
+        {"vm": delete_error, "qr": delete_error},
+    )
+    with pytest.raises(CloudError, match="cleanup incomplete"):
+        runtime.delete("tpu")
+
+
+@pytest.mark.parametrize("kind", ["vm", "qr"])
+def test_delete_permission_failure_remains_permanent(tmp_path, kind):
+    runtime = DeleteRuntime(
+        load_queue(write_queue(tmp_path)), ["CREATING"], ["FAILED"],
+        {kind: "PERMISSION_DENIED"},
+    )
+    with pytest.raises(PermanentCloudError, match="PERMISSION_DENIED"):
+        runtime.delete("tpu")
+
+
+def test_delete_state_lookup_permission_failure_is_not_swallowed(tmp_path):
+    runtime = DeleteRuntime(load_queue(write_queue(tmp_path)), [], [])
+
+    def denied(name):
+        raise PermanentCloudError("PERMISSION_DENIED")
+
+    runtime._vm_state = denied
+    with pytest.raises(PermanentCloudError):
+        runtime.delete("tpu")
+    assert runtime.deleted == []
+
+
 def test_mount_validation_script_is_valid_and_checks_exact_mount(tmp_path):
     queue = load_queue(write_queue(tmp_path))
 
@@ -145,6 +237,39 @@ def test_bootstrap_runs_workers_in_parallel_after_all_mounts(tmp_path):
 
     ParallelBootstrapRuntime(queue).prepare("tpu", tmp_path / "logs")
     assert sorted(bootstrapped) == [0, 1]
+
+
+@pytest.mark.parametrize("accelerator,workers", [("v5p-16", 2), ("v6e-32", 8)])
+def test_bootstrap_receives_queue_and_runtime_environment(tmp_path, accelerator, workers):
+    queue = load_queue(write_queue(tmp_path, tpu={
+        "zone": "us-east5-b", "accelerator": accelerator,
+        "runtime_version": "test-runtime", "spot": True,
+    }))
+
+    class CaptureBootstrapRuntime(CloudRuntime):
+        def __init__(self, loaded):
+            super().__init__(loaded)
+            self.bootstrap_scripts = []
+
+        def _run(self, command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        def _run_ssh(self, name, worker, script, log):
+            if "gcsfuse --implicit-dirs" not in script:
+                self.bootstrap_scripts.append(script)
+            return 0
+
+    runtime = CaptureBootstrapRuntime(queue)
+    runtime.prepare("test-tpu", tmp_path / "logs")
+
+    assert len(runtime.bootstrap_scripts) == workers
+    for script in runtime.bootstrap_scripts:
+        assert "export LITERAL='${VENV}'" in script
+        assert "export TPU_NAME=test-tpu" in script
+        assert "export TPU_ZONE=us-east5-b" in script
+        assert f"export TPU_WORKER_COUNT={workers}" in script
+        assert "export BUCKET_MOUNT=/home/test/bucket" in script
+        assert "export JOBMAN_QUEUE_NAME=test-queue" in script
 
 
 @pytest.mark.parametrize("returncode,gone", [(255, False), (1, True)])
@@ -307,6 +432,7 @@ class TaskRuntime(CloudRuntime):
         super().__init__(queue)
         self.returns = returns
         self.gone = gone
+        self.scripts = []
 
     def _run(self, command, **kwargs):
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
@@ -314,8 +440,9 @@ class TaskRuntime(CloudRuntime):
     def _run_ssh(self, name, worker, script, log):
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("test\n")
-        if "git clone" not in script:
+        if "\nbash " not in script:
             return 0
+        self.scripts.append(script)
         return self.returns[worker]
 
     def node_is_gone(self, name):
@@ -341,3 +468,40 @@ def test_multiworker_outcome_classification(tmp_path, returns, gone, outcome):
         snapshot_dir=snapshot, log_dir=tmp_path / "logs",
     )
     assert result.outcome == outcome
+
+
+def test_remote_task_receives_authoritative_queue_name(tmp_path):
+    queue = load_queue(write_queue(tmp_path))
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "run.sh").write_text("echo ok\n")
+    task = {
+        "source": {"repo": "https://example.invalid/repo.git", "ref": "main"},
+        "environment": {},
+        "run": {"script": "run.sh", "args": [], "workers": [0]},
+    }
+    runtime = TaskRuntime(queue, [0, 0])
+
+    runtime.run_task(
+        name="test-jobman-queue-1", job_id="job", attempt=1, task=task,
+        snapshot_dir=snapshot, log_dir=tmp_path / "logs",
+    )
+
+    assert f"export JOBMAN_QUEUE_NAME={queue.config.name}" in runtime.scripts[0]
+
+
+@pytest.mark.parametrize("returncode,outcome", [(0, "SUCCEEDED"), (1, "TASK_FAILED"), (255, "INFRA_ERROR")])
+def test_preinstalled_task_runs_script_without_git_or_removal(tmp_path, returncode, outcome):
+    queue = load_queue(write_queue(tmp_path))
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "run.sh").write_text("echo runtime-check\n")
+    task = {"source": {"mode": "preinstalled"}, "environment": {},
+            "run": {"script": "run.sh", "args": ["arg with spaces"], "workers": [0]}}
+    runtime = TaskRuntime(queue, [returncode, 0])
+    result = runtime.run_task(name="tpu", job_id="job", attempt=1, task=task,
+        snapshot_dir=snapshot, log_dir=tmp_path / "logs")
+    assert result.outcome == outcome
+    script = runtime.scripts[0]
+    assert "git " not in script and "rm -rf" not in script
+    assert "bash /home/test/.local/state/jobman/jobs/job/attempt-1/run.sh 'arg with spaces'" in script

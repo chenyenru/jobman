@@ -1,0 +1,47 @@
+version: 1
+
+# Queues listed here remain in Jobman's recovery database but are neither shown
+# nor cloud-probed by the control board.
+ignored_queues: []
+
+# Optional historical guidance. Windows are half-open UTC intervals and may
+# cross midnight. The board reports OPEN/CLOSED but never submits automatically.
+availability_profiles:
+  - zone: us-east5-b
+    accelerator_family: v6e
+    mode: windowed
+    recommended_utc_windows:
+      - {start: "19:00", end: "02:00"}
+    avoid_utc_windows:
+      - {start: "04:00", end: "09:00"}
+    historical_probe_success_percent: 6.2
+    history_start: "2026-08-24"
+    history_end: "2026-09-05"
+    note: Example only; refresh from your project's own allocator history.
+
+  - zone: asia-northeast1-b
+    accelerator_family: v6e
+    mode: anytime
+    historical_probe_success_percent: 91.4
+    history_start: "2026-08-24"
+    history_end: "2026-09-05"
+
+experiments:
+  - id: q3vl-visualprobe-hard
+    title: Qwen3VL · VisualProbe Hard evaluation
+    portable_task: tasks/visualprobe/task.yaml
+    compatible_accelerators:
+      - v6e-32
+      - v6e-64
+    allowed_regions:
+      - us-east5
+      - asia-northeast1
+    artifact_buckets:
+      us-east5:
+        - replace-with-us-east5-regional-bucket
+      asia-northeast1:
+        - replace-with-asia-northeast1-regional-bucket
+    current_job_id: null
+    owner_task_id: null
+    checkpoint_id: q3vl-visualprobe-hard
+    priority: normal

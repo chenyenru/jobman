@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the Jobman TPU control board every minute
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=30s
+AccuracySec=5s
+RandomizedDelaySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

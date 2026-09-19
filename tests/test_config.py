@@ -57,6 +57,24 @@ def test_valid_config_preserves_literal_shell_values(tmp_path):
     assert entries[0].task.script.read_text() == 'echo "${VENV}"\n'
 
 
+def test_preinstalled_source_is_explicit_and_strict(tmp_path):
+    path = write_task(tmp_path / "valid", source={"mode": "preinstalled"})
+    assert load_submission(path, num_workers=2)[0].task.config.source.mode == "preinstalled"
+    for index, source in enumerate((None, {}, {"mode": "preinstalled", "repo": "ignored"})):
+        path = write_task(tmp_path / str(index), source=source)
+        with pytest.raises(ConfigError):
+            load_submission(path, num_workers=2)
+
+
+def test_queue_preparation_retries_are_bounded(tmp_path):
+    assert load_queue(write_queue(tmp_path / "default")).config.prepare_retries == 3
+    assert load_queue(
+        write_queue(tmp_path / "disabled", prepare_retries=0)
+    ).config.prepare_retries == 0
+    with pytest.raises(ConfigError, match="less than or equal to 20"):
+        load_queue(write_queue(tmp_path / "too-many", prepare_retries=21))
+
+
 def test_v4_is_the_only_supported_schema_version(tmp_path):
     queue = write_queue(tmp_path / "queue", version=3)
     with pytest.raises(ConfigError, match="Input should be 4"):

@@ -19,19 +19,28 @@ def with_user_prefix(user: str, name: str) -> str:
 
 
 def tpu_resource_name(
-    user: str, queue_name: str, slot: int, *, index_start: int = 1
+    user: str,
+    queue_name: str,
+    slot: int,
+    *,
+    index_start: int = 1,
+    resource_name_prefix: str | None = None,
 ) -> str:
     """Build a GCP-safe, user-prefixed queued-resource/TPU name."""
     if index_start < 1:
         raise ValueError("resource index start must be positive")
     prefix = _slug(user)
-    queue = _slug(queue_name)
+    queue = _slug(resource_name_prefix or queue_name)
     if queue.startswith(f"{prefix}-"):
         queue = queue[len(prefix) + 1 :]
     # A queue name ending in ``-machine`` is already an explicit TPU naming
     # prefix. Preserve it so workload owners can use stable region/accelerator
     # names without Jobman's implementation detail appearing in GCP.
-    if re.fullmatch(r"[a-z]+-[a-z]+[0-9]+-v[0-9]+[a-z]*-[0-9]+-machine", queue):
+    if queue.endswith("-machine") and (
+        resource_name_prefix is not None or re.fullmatch(
+            r"[a-z]+-[a-z]+[0-9]+-v[0-9]+[a-z]*-[0-9]+-machine", queue
+        )
+    ):
         name = f"{prefix}-{queue}-{slot + index_start}"
     else:
         name = f"{prefix}-jobman-{queue}-{slot + 1}"

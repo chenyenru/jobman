@@ -9,8 +9,8 @@ Jobman v4 is a small, local task queue for Google Cloud TPU VMs. Its data model 
 - A **task** describes source code and a script to run.
 - A **queue** describes reusable TPU capacity, one regional bucket mount, and
   machine bootstrap scripts.
-- A **job** is an immutable submission of a task to a queue. Each retry is
-  recorded as a separate attempt.
+- A **job** is an immutable submission of a task to one queue or a compatible
+  queue pool. Each retry is recorded as a separate attempt.
 
 Jobman v4 intentionally does not manage Conda, Docker, evaluation shards,
 billing reports, or application-level checkpointing. Put those policies in
@@ -64,6 +64,7 @@ local rehearsal and a facilitator talk track before the live TPU steps.
 version: 4
 name: v5p64-spot
 capacity: 1
+prepare_retries: 3
 idle_timeout: 10m
 tpu:
   zone: us-central1-a
@@ -115,7 +116,7 @@ controller:
 The controller script is copied into the job's immutable input snapshot and
 starts only after TPU provisioning and preparation have completed and the job
 attempt is `RUNNING`. It receives the normal runtime environment plus
-`JOBMAN_QUEUE_NAME`, `JOBMAN_STATE_DIR`, and `JOBMAN_SNAPSHOT_DIR`. Its output
+`JOBMAN_STATE_DIR` and `JOBMAN_SNAPSHOT_DIR`. Its output
 is stored as `controller.log` in the attempt, so `jobman logs JOB_ID` shows it
 alongside per-worker logs. `jobman status` reports the component's `PENDING`,
 `RUNNING`, `RESTART_WAIT`, `SUCCEEDED`, `FAILED`, `STOPPED`, or `INTERRUPTED`
@@ -141,23 +142,79 @@ jobman requeue JOB_ID
 jobman queue status v5p64-spot
 ```
 
+To let separate Spot queues race for the same work, repeat `--queue`:
+
+```bash
+jobman submit task.yaml \
+  --queue queues/v5p64-central1-a.yaml \
+  --queue queues/v5p64-central1-b.yaml
+```
+
+This creates one job, not one copy per queue. Eligible queues may request Spot
+capacity for it concurrently, but only a prepared resource can claim the job.
+Every supervisor uses the same SQLite transaction for that final claim, so only
+one resource slot can own an attempt; losing capacity requests are cancelled or
+reused for other queued work. If the winning TPU is preempted, the job returns
+to `RETRY_WAIT`; when the backoff ends, the queues race again. Attempt history
+records the actual resource used each time.
+
+Eligible queues must have unique names and the same workload contract:
+`remote.user`, TPU accelerator, runtime version and region, storage bucket and
+mount, and queue environment. Zones within that region, projects, capacity,
+resource names, bootstrap steps, and Spot vs. on-demand pricing may differ. Each
+queue still independently validates that its bucket is in the TPU's exact region
+before provisioning, so a pool cannot weaken storage locality. Queue claims and
+retries use only Jobman's local SQLite state; they do not list, poll, or write
+Cloud Storage objects.
+
+All queues in a pool are supervised by the same Jobman controller host and
+state directory. This feature does not turn the local SQLite database into a
+cross-host scheduler.
+
+For one experiment split across separate region-local jobs, the controller can
+also maintain an explicit shard ledger with expiring claims and per-attempt TPU
+provenance. See [Cross-region shard ledger](docs/control-board.md#cross-region-shard-ledger).
+
+The same control board can combine continuously reconciled queue/cloud state
+with configured historical UTC allocation windows:
+
+```bash
+jobman board availability
+jobman board availability --live
+```
+
+This tracker is advisory and read-only; it never submits or cancels work. See
+[TPU Control Board](docs/control-board.md) for profile configuration and JSON
+output.
+
 `jobman clean` archives terminal jobs so they no longer appear in the default
 status view; it preserves their attempts, logs, and immutable input snapshots.
 Use `jobman clean --all [--queue QUEUE]` for bulk cleanup and
 `jobman status --all` to include archived jobs.
 
-`jobman status` groups jobs by queue and summarizes their states before showing
-an aligned, terminal-width-aware table. Its progress counters partition jobs
-into `correct` (`SUCCEEDED`), `running` (`RUNNING`), and `left` (all remaining
-states). `jobman instance [--queue QUEUE]`
+With registered experiments, `jobman status` and `jobman board` show active
+experiments, measured workload progress, and current capacity requests grouped
+by region and accelerator. Inactive experiments and old capacity-holder jobs
+are hidden by default. `jobman board capacity` lists current request names,
+including replacements; `jobman board --all` shows historical scheduler records.
+`jobman board status --json` retains the full machine-readable snapshot.
+
+Use `jobman status JOB_ID`, `jobman status --queue QUEUE`, or `jobman status
+--all` for native job details. Without an experiment registry, `jobman status`
+continues to show the native job table grouped by queue. Its counters partition
+jobs into `correct` (`SUCCEEDED`), `running` (`RUNNING`), and `left` (remaining
+states); these are scheduler counts, not measured training progress.
+`jobman instance [--queue QUEUE]`
 lists currently allocated TPU resource slots and the active job assigned to
 each one. Add `--all` to include inactive, errored, and absent slots as well.
 
-During dispatch, `PROVISIONING` means Jobman is waiting for TPU VM capacity.
-Once the VM reports ready, the job changes to `PREPARING` while Jobman verifies
-the bucket mount and runs queue bootstrap steps. Per-worker work runs in
-parallel, with a barrier between mount, staged-file, and ordered bootstrap-step
-phases. It changes to `RUNNING` only when a task attempt starts.
+During capacity acquisition, the resource slot is `PROVISIONING` while Jobman
+waits for a TPU VM and `PREPARING` while it verifies the bucket mount and runs
+queue bootstrap steps. The job remains claimable so another eligible queue can
+win first. Per-worker preparation runs in parallel, with a barrier between
+mount, staged-file, and ordered bootstrap-step phases. The job changes to
+`RUNNING` only after one prepared slot atomically claims it and starts an
+attempt.
 
 Submission starts the queue supervisor if needed. The queue provisions only
 when runnable work exists, reuses healthy capacity, and deletes an idle TPU
@@ -193,8 +250,40 @@ Every task must declare `retry_for` using `s`, `m`, `h`, or `d`. Note that the c
 starts when the scheduler first dispatches the job, *i.e.*, times spent in provisioning, execution, retry backoff, and
 preemption recovery consume the budget.
 
+A transient TPU cleanup error quarantines only the affected resource slot
+(`ERROR` in `jobman instance`) and retries with backoff, without stopping the
+queue's other slots. No job is assigned to that slot until both its TPU VM
+and queued resource are confirmed absent. This also handles delete operations
+aborted by failed TPU creation. Preparation-stage permission, bootstrap, and
+remote-file errors are retried on the same allocated TPU up to
+`prepare_retries` additional times, using exponential backoff without extending
+the task's `retry_for` deadline. They fail closed after that bound; set
+`prepare_retries: 0` for fail-on-first-error behavior. Unsuccessful cleanup
+during queue shutdown remains an error.
+
 During task failures or confirmed preemptions, Jobman uses exponential backoff from roughly
 30 seconds to 10 minutes. No new attempt starts after the deadline, but running attempt won't be killed.
+
+### Restarting a supervisor around existing holds
+
+Normal `jobman queue start` retains its recovery semantics: active attempts are
+marked indeterminate and non-absent TPU slots are reconciled through cleanup.
+Do not use it after a controller reboot when existing TPU holds or externally
+launched workloads must be preserved.
+
+Use the queue's registered immutable snapshot and opt into adoption instead:
+
+```bash
+jobman queue start /path/from/jobman-queue-status/queue.yaml --adopt-existing
+```
+
+Adoption performs exact VM and queued-resource reads for every slot. Existing
+resources are preserved and monitored using the independent worker-observation
+receipt. Process, device-owner, incomplete, stale, and failed observations are
+reported separately; unknown evidence fails closed and never authorizes cleanup
+or a second workload. Absent, terminal, and unknown slots remain protected for explicit `recover-slot`
+or workload-adapter handling; adoption never creates, deletes, releases, or
+reruns capacity. Adopted slots are never deleted by supervisor failure cleanup.
 
 ### When a job `FAILED`
 
@@ -277,6 +366,7 @@ These variables are injected for each attempt and cannot be supplied by config:
 - `TPU_ZONE`
 - `TPU_WORKER_COUNT`
 - `BUCKET_MOUNT`
+- `JOBMAN_QUEUE_NAME`
 
 Task and bootstrap paths resolve relative to their declaring YAML files. At submission, the task YAML and run script are copied into the immutable job
 snapshot, so later edits do not change queued work.

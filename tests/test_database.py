@@ -12,6 +12,16 @@ def register(db: Database):
     db.ensure_resources("q", 2, user="test")
 
 
+def register_queue(db: Database, name: str):
+    db.register_queue(
+        name=name,
+        config_path=f"/{name}.yaml",
+        config_json="{}",
+        config_hash=f"hash-{name}",
+    )
+    db.ensure_resources(name, 1, user="test")
+
+
 def entry(alias: str, needs=()):
     return {
         "submission_id": alias,
@@ -60,6 +70,145 @@ def test_transactional_claim_allows_only_one_slot(tmp_path):
     for thread in threads:
         thread.join()
     assert sum(value is not None for value in claimed) == 1
+
+
+def test_transactional_claim_across_eligible_queues_allows_only_one_slot(tmp_path):
+    db = Database(tmp_path)
+    register_queue(db, "zone-a")
+    register_queue(db, "zone-b")
+    job_id = db.create_submission(
+        "zone-a",
+        [entry("portable")],
+        user="test",
+        eligible_queue_names=["zone-a", "zone-b"],
+    )[0]
+    claimed = []
+
+    def reserve(queue_name):
+        row = db.reserve_job(queue_name, f"{queue_name}:0", parse_duration)
+        claimed.append((queue_name, row["id"] if row else None))
+
+    threads = [
+        threading.Thread(target=reserve, args=(queue_name,))
+        for queue_name in ("zone-a", "zone-b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    winners = [(queue_name, claimed_id) for queue_name, claimed_id in claimed if claimed_id]
+    assert len(winners) == 1
+    assert winners[0][1] == job_id
+    assert db.eligible_queues(job_id) == ["zone-a", "zone-b"]
+    assert db.jobs(queue_name="zone-b", job_id=job_id)[0]["id"] == job_id
+
+
+def test_preempted_attempt_can_move_to_another_eligible_queue(monkeypatch, tmp_path):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("jobman.database.time.time", lambda: clock["now"])
+    db = Database(tmp_path)
+    register_queue(db, "zone-a")
+    register_queue(db, "zone-b")
+    job_id = db.create_submission(
+        "zone-a",
+        [entry("portable")],
+        user="test",
+        eligible_queue_names=["zone-a", "zone-b"],
+    )[0]
+
+    db.reserve_job("zone-a", "zone-a:0", parse_duration)
+    db.start_attempt(job_id, "zone-a:0")
+    clock["now"] = 1010
+    assert db.finish_attempt(
+        job_id,
+        outcome="PREEMPTED",
+        detail="spot capacity reclaimed",
+        worker_results={},
+        backoff_seconds=0,
+    ) == "RETRY_WAIT"
+
+    claimed = db.reserve_job("zone-b", "zone-b:0", parse_duration)
+    assert claimed["id"] == job_id
+    db.start_attempt(job_id, "zone-b:0")
+    assert [row["resource_id"] for row in db.attempts(job_id)] == [
+        "zone-a:0",
+        "zone-b:0",
+    ]
+    assert db.recover_active_jobs("zone-a") == []
+    assert [row["id"] for row in db.recover_active_jobs("zone-b")] == [job_id]
+
+
+def test_recover_active_resource_only_releases_selected_slot(monkeypatch, tmp_path):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("jobman.database.time.time", lambda: clock["now"])
+    db = Database(tmp_path)
+    register(db)
+    first, second = db.create_submission(
+        "q", [entry("first"), entry("second")], user="test"
+    )
+    db.reserve_job("q", "q:0", parse_duration)
+    db.start_attempt(first, "q:0")
+    db.reserve_job("q", "q:1", parse_duration)
+    db.start_attempt(second, "q:1")
+
+    recovered = db.recover_active_resource("q:0", "verified missing")
+
+    assert [row["id"] for row in recovered] == [first]
+    assert db.jobs(job_id=first)[0]["status"] == "RETRY_WAIT"
+    assert db.jobs(job_id=first)[0]["current_resource"] is None
+    assert db.attempts(first)[0]["outcome"] == "INFRA_ERROR"
+    assert db.resource("q:0")["status"] == "ABSENT"
+    assert db.jobs(job_id=second)[0]["status"] == "RUNNING"
+    assert db.jobs(job_id=second)[0]["current_resource"] == "q:1"
+
+
+def test_eligible_queues_can_race_capacity_before_one_claims(monkeypatch, tmp_path):
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("jobman.database.time.time", lambda: clock["now"])
+    db = Database(tmp_path)
+    register_queue(db, "zone-a")
+    register_queue(db, "zone-b")
+    job_id = db.create_submission(
+        "zone-a",
+        [entry("portable")],
+        user="test",
+        eligible_queue_names=["zone-a", "zone-b"],
+    )[0]
+
+    demand_a = db.request_capacity("zone-a", "zone-a:0", parse_duration)
+    clock["now"] = 1001
+    demand_b = db.request_capacity("zone-b", "zone-b:0", parse_duration)
+
+    assert demand_a["id"] == demand_b["id"] == job_id
+    assert demand_a["retry_deadline"] == demand_b["retry_deadline"] == 4600
+    winner = db.reserve_job("zone-b", "zone-b:0", parse_duration)
+    assert winner["id"] == job_id
+    assert not db.capacity_request_is_active("zone-a:0")
+    assert not db.capacity_request_is_active("zone-b:0")
+
+
+def test_one_queue_does_not_request_duplicate_capacity_for_one_job(tmp_path):
+    db = Database(tmp_path)
+    register(db)
+    job_id = db.create_submission("q", [entry("only")], user="test")[0]
+
+    assert db.request_capacity("q", "q:0", parse_duration)["id"] == job_id
+    assert db.request_capacity("q", "q:1", parse_duration) is None
+    assert db.cancel_job(job_id) == "CANCELLED"
+    assert not db.capacity_request_is_active("q:0")
+
+
+def test_existing_jobs_are_backfilled_into_their_original_queue(tmp_path):
+    db = Database(tmp_path)
+    register(db)
+    job_id = db.create_submission("q", [entry("legacy-v4")], user="test")[0]
+    with db.transaction() as connection:
+        connection.execute("DROP TABLE job_queues")
+
+    reopened = Database(tmp_path)
+
+    assert reopened.eligible_queues(job_id) == ["q"]
 
 
 def test_manifest_fifo_order_is_explicit(tmp_path):

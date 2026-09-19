@@ -1,0 +1,14 @@
+[Unit]
+Description=Observe current workload activity independently of TPU scheduling
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/controller/four-experiments-20260905
+ExecStart=%h/.venvs/jobman-v4/bin/python %h/controller/four-experiments-20260905/board_activity_observer.py
+TimeoutStartSec=100s
+KillMode=control-group
+Nice=5
+UMask=0077
+Environment=PYTHONUNBUFFERED=1

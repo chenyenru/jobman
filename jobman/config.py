@@ -130,8 +130,10 @@ class QueueConfig(StrictModel):
     version: Literal[4]
     name: str = Field(pattern=_NAME_RE)
     capacity: int = Field(default=1, ge=1, le=64)
+    resource_name_prefix: str | None = Field(default=None, pattern=_NAME_RE)
     resource_index_start: int = Field(default=1, ge=1)
     idle_timeout: str = "10m"
+    prepare_retries: int = Field(default=3, ge=0, le=20)
     tpu: TPUConfig
     storage: StorageConfig
     remote: RemoteConfig
@@ -169,6 +171,12 @@ class SourceConfig(StrictModel):
     ref: str = Field(min_length=1)
 
 
+class PreinstalledSourceConfig(StrictModel):
+    """Explicitly use a worker-local runtime verified by the workload script."""
+
+    mode: Literal["preinstalled"]
+
+
 class RunConfig(StrictModel):
     script: str
     args: list[str] = Field(default_factory=list)
@@ -195,7 +203,7 @@ class TaskConfig(StrictModel):
     version: Literal[4]
     name: str = Field(pattern=_NAME_RE)
     retry_for: str
-    source: SourceConfig
+    source: SourceConfig | PreinstalledSourceConfig
     environment: dict[str, EnvironmentValue] = Field(default_factory=dict)
     run: RunConfig
     controller: ControllerConfig | None = None
