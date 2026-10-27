@@ -466,7 +466,11 @@ class QueueSupervisor:
         while not self.stop_event.is_set():
             resource = self.database.resource(resource_id)
             try:
-                vm, request = self.cloud.resource_states(resource["tpu_name"])
+                lister = getattr(self.cloud, "listed_resource_states", None)
+                vm, request = (
+                    lister(resource["tpu_name"], self.database.root / "zone-listings")
+                    if lister else self.cloud.resource_states(resource["tpu_name"])
+                )
                 activity, reason = self._adopted_activity(resource_id)
                 current = (vm, request, activity, reason)
                 if current != previous:

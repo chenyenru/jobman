@@ -271,6 +271,7 @@ def relaunch_terminal_slot(
 
 def _load_compatible_queues(
     queue_paths: str | Path | Sequence[str | Path],
+    *, hf_portable: bool = False,
 ) -> list[LoadedQueue]:
     if isinstance(queue_paths, (str, Path)):
         paths = [queue_paths]
@@ -296,9 +297,9 @@ def _load_compatible_queues(
             differences.append("tpu.accelerator")
         if candidate.tpu.runtime_version != primary.tpu.runtime_version:
             differences.append("tpu.runtime_version")
-        if candidate.tpu.zone.rsplit("-", 1)[0] != primary_region:
+        if not hf_portable and candidate.tpu.zone.rsplit("-", 1)[0] != primary_region:
             differences.append("TPU region")
-        if candidate.storage.bucket != primary.storage.bucket:
+        if not hf_portable and candidate.storage.bucket != primary.storage.bucket:
             differences.append("storage.bucket")
         if candidate.storage.mount != primary.storage.mount:
             differences.append("storage.mount")
@@ -324,15 +325,16 @@ def submit(
     autostart: bool = True,
 ) -> list[str]:
     database = database or Database()
-    queues = _load_compatible_queues(queue_path)
+    paths = [queue_path] if isinstance(queue_path, (str, Path)) else list(queue_path)
+    if not paths:
+        raise ValueError("at least one queue is required")
+    initial_queues = [load_queue(path) for path in paths]
+    num_workers = min(infer_num_workers(queue.config.tpu.accelerator) for queue in initial_queues)
+    entries = load_submission(input_path, num_workers=num_workers)
+    queues = _load_compatible_queues(paths, hf_portable=all(entry.task.config.hf_checkpoint for entry in entries))
     for queue in queues:
         register_queue(database, queue)
-
     primary = queues[0]
-    num_workers = min(
-        infer_num_workers(queue.config.tpu.accelerator) for queue in queues
-    )
-    entries = load_submission(input_path, num_workers=num_workers)
 
     if autostart:
         for queue in queues:
@@ -351,6 +353,11 @@ def submit(
         os.chmod(snapshot_dir / "run.sh", 0o500)
         if entry.task.controller_script is not None:
             os.chmod(snapshot_dir / "controller.sh", 0o500)
+        if entry.task.config.hf_checkpoint:
+            shutil.copy2(Path(__file__).with_name("hf_transfer.py"), snapshot_dir / "hf_transfer.py")
+            (snapshot_dir / "hf_checkpoint.json").write_text(entry.task.config.hf_checkpoint.model_dump_json())
+            os.chmod(snapshot_dir / "hf_transfer.py", 0o400)
+            os.chmod(snapshot_dir / "hf_checkpoint.json", 0o400)
         task_json = json.dumps(entry.task.config.model_dump(mode="json"), sort_keys=True)
         (snapshot_dir / "task.json").write_text(task_json + "\n")
         os.chmod(snapshot_dir / "task.json", 0o400)

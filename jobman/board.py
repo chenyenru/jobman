@@ -18,6 +18,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from jobman.database import Database
+from jobman.config import HFCheckpoint, HFLatestCheckpoint
 
 
 FRESH_AFTER_SECONDS = 120
@@ -38,6 +39,10 @@ EXPERIMENT_JOB_ROLES = {"WORKLOAD", "CAPACITY_REQUEST", "FINALIZER"}
 _ALLOWED_BOARD_COMMAND_PREFIXES = (
     ("gcloud", "compute", "tpus", "tpu-vm", "describe"),
     ("gcloud", "compute", "tpus", "queued-resources", "describe"),
+    # Zone-wide Cloud TPU API listings (not Cloud Storage): one call per zone
+    # replaces a describe pair per registered resource during reconcile.
+    ("gcloud", "compute", "tpus", "tpu-vm", "list"),
+    ("gcloud", "compute", "tpus", "queued-resources", "list"),
     # Cloud Storage Buckets.get is a Class B metadata read. Keep this exact:
     # no bucket/object listing, copying, rewriting, composing, or writing.
     ("gcloud", "storage", "buckets", "describe"),
@@ -61,6 +66,7 @@ class ExperimentConfig(BaseModel):
     current_job_id: str | None = None
     owner_task_id: str | None = None
     checkpoint_id: str | None = None
+    hf_checkpoint: HFCheckpoint | HFLatestCheckpoint | None = None
     assigned_resource_ids: list[str] = Field(default_factory=list)
     priority: Literal["low", "normal", "high", "urgent"] = "normal"
 
@@ -289,6 +295,63 @@ class CloudProbe:
             observed_at=observed_at or time.time(),
             error="; ".join(errors) if errors else None,
         )
+
+    def _list_states(self, command: list[str], state_key: tuple[str, ...]) -> tuple[dict[str, str] | None, str | None]:
+        try:
+            result = _run_board_command(self.runner, command)
+        except subprocess.TimeoutExpired:
+            return None, f"cloud list timed out after {CLOUD_COMMAND_TIMEOUT_SECONDS}s"
+        if result.returncode:
+            return None, _command_error(result) or "cloud list failed"
+        try:
+            items = json.loads(result.stdout or "[]")
+            states = {}
+            for item in items:
+                value = item
+                for key in state_key:
+                    value = (value or {}).get(key)
+                states[str(item["name"]).rsplit("/", 1)[-1]] = (str(value or "").strip().upper() or "UNKNOWN")
+            return states, None
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            return None, f"cloud list returned unparseable output: {exc}"
+
+    def observe_zone(
+        self,
+        *,
+        names: list[str],
+        zone: str,
+        project: str | None,
+        observed_at: float | None = None,
+    ) -> dict[str, CloudObservation]:
+        """Observe many resources with one VM list and one queued-resource list.
+
+        A name absent from a successful listing is NOT_FOUND, exactly as a
+        describe would report it; a failed listing is UNKNOWN with the error.
+        """
+        vm_command = [
+            "gcloud", "compute", "tpus", "tpu-vm", "list",
+            "--zone", zone, "--format=json(name,state)", *_project_args(project),
+        ]
+        qr_command = [
+            "gcloud", "compute", "tpus", "queued-resources", "list",
+            "--zone", zone, "--format=json(name,state.state)", *_project_args(project),
+        ]
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            vm_future = executor.submit(self._list_states, vm_command, ("state",))
+            qr_future = executor.submit(self._list_states, qr_command, ("state", "state"))
+            vm_states, vm_error = vm_future.result()
+            qr_states, qr_error = qr_future.result()
+        errors = [error for error in (vm_error, qr_error) if error]
+        at = observed_at or time.time()
+        return {
+            name: CloudObservation(
+                vm_state="UNKNOWN" if vm_states is None else vm_states.get(name, "NOT_FOUND"),
+                queued_resource_state="UNKNOWN" if qr_states is None else qr_states.get(name, "NOT_FOUND"),
+                observed_at=at,
+                error="; ".join(errors) if errors else None,
+            )
+            for name in names
+        }
 
 
 class BucketProbe:
@@ -1720,46 +1783,77 @@ def _reconcile_locked(
         grouped.setdefault(key, []).append(row)
 
     recorded: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
-        futures = {
-            executor.submit(
-                probe.observe,
-                name=name,
-                zone=zone,
-                project=project,
-                observed_at=fixed_observed_at,
-            ): (project, zone, name)
-            for project, zone, name in grouped
-        }
-        for future in as_completed(futures):
-            key = futures[future]
-            try:
-                observation = future.result()
-            except Exception as exc:
-                observation = CloudObservation(
-                    vm_state="UNKNOWN", queued_resource_state="UNKNOWN",
-                    observed_at=fixed_observed_at or time.time(), error=str(exc),
+
+    def publish(key, observation: CloudObservation) -> None:
+        # Publish each finished observation immediately. A slow or
+        # interrupted fleet pass must not withhold already observed state.
+        # Only failed reads need the prior same-identity observation; its
+        # original timestamp remains authoritative while the error is shown.
+        previous_observations = database.resource_observations() if observation.error else {}
+        completed = []
+        for row in grouped[key]:
+            payload = {"resource_id": row["id"], **asdict(observation)}
+            previous = previous_observations.get(row["id"])
+            if previous is not None:
+                payload.update(
+                    vm_state=previous["vm_state"],
+                    queued_resource_state=previous["queued_resource_state"],
+                    observed_at=previous["observed_at"],
                 )
-            # Publish each finished exact describe immediately. A slow or
-            # interrupted fleet pass must not withhold already observed state.
-            # Only failed reads need the prior same-identity observation; its
-            # original timestamp remains authoritative while the error is shown.
-            previous_observations = database.resource_observations() if observation.error else {}
-            completed = []
-            for row in grouped[key]:
-                payload = {"resource_id": row["id"], **asdict(observation)}
-                previous = previous_observations.get(row["id"])
-                if previous is not None:
-                    payload.update(
-                        vm_state=previous["vm_state"],
-                        queued_resource_state=previous["queued_resource_state"],
-                        observed_at=previous["observed_at"],
-                    )
-                completed.append({**payload, 'expected_identity': probe_identities[row['id']]})
-                recorded.append(payload)
-            # The transaction rejects stale or replaced-resource observations,
-            # including replacements made while this probe was in flight.
-            database.record_resource_observations(completed)
+            completed.append({**payload, 'expected_identity': probe_identities[row['id']]})
+            recorded.append(payload)
+        # The transaction rejects stale or replaced-resource observations,
+        # including replacements made while this probe was in flight.
+        database.record_resource_observations(completed)
+
+    def failed(exc: Exception) -> CloudObservation:
+        return CloudObservation(
+            vm_state="UNKNOWN", queued_resource_state="UNKNOWN",
+            observed_at=fixed_observed_at or time.time(), error=str(exc),
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+        if hasattr(probe, "observe_zone"):
+            # One VM list and one queued-resource list per zone, instead of a
+            # describe pair per registered resource (most of which are absent).
+            zones: dict[tuple[str | None, str], list[tuple]] = {}
+            for key in grouped:
+                zones.setdefault(key[:2], []).append(key)
+            futures = {
+                executor.submit(
+                    probe.observe_zone,
+                    names=[key[2] for key in keys],
+                    zone=zone,
+                    project=project,
+                    observed_at=fixed_observed_at,
+                ): keys
+                for (project, zone), keys in zones.items()
+            }
+            for future in as_completed(futures):
+                keys = futures[future]
+                try:
+                    observations = future.result()
+                except Exception as exc:
+                    observations = {key[2]: failed(exc) for key in keys}
+                for key in keys:
+                    publish(key, observations.get(key[2]) or failed(RuntimeError("zone listing omitted resource")))
+        else:
+            futures = {
+                executor.submit(
+                    probe.observe,
+                    name=name,
+                    zone=zone,
+                    project=project,
+                    observed_at=fixed_observed_at,
+                ): (project, zone, name)
+                for project, zone, name in grouped
+            }
+            for future in as_completed(futures):
+                try:
+                    observation = future.result()
+                except Exception as exc:
+                    observation = failed(exc)
+                publish(futures[future], observation)
     return sorted(recorded, key=lambda item: item["resource_id"])
 
 

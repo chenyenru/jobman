@@ -15,6 +15,9 @@ dependencies = [
     "PyYAML>=6,<7",
 ]
 
+[project.optional-dependencies]
+hf = ["huggingface_hub>=0.24,<2"]
+
 [project.scripts]
 jobman = "jobman.cli:cli"
 

@@ -160,6 +160,59 @@ class CloudRuntime:
             return "UNKNOWN"
         return (result.stdout or "").strip().upper() or "NOT_FOUND"
 
+    def _list_zone_states(self) -> dict:
+        """One VM list and one queued-resource list for this queue's zone."""
+        listings = {}
+        for key, command, path in (
+            ("vm", ["gcloud", "compute", "tpus", "tpu-vm", "list"], ("state",)),
+            ("qr", ["gcloud", "compute", "tpus", "queued-resources", "list"], ("state", "state")),
+        ):
+            result = self._run([
+                *command, "--zone", self.config.tpu.zone,
+                "--format=json(name,state)" if key == "vm" else "--format=json(name,state.state)",
+                *self._project_args(),
+            ])
+            if result.returncode:
+                raise CloudError(((result.stderr or "") + (result.stdout or "")).strip() or "zone list failed")
+            states = {}
+            for item in json.loads(result.stdout or "[]"):
+                value = item
+                for part in path:
+                    value = (value or {}).get(part)
+                states[str(item["name"]).rsplit("/", 1)[-1]] = str(value or "").strip().upper() or "UNKNOWN"
+            listings[key] = states
+        return listings
+
+    def listed_resource_states(self, name: str, cache_dir: Path, *, max_age: float = 20) -> tuple[str, str]:
+        """Monitoring-only VM/queued-resource states from a shared zone listing.
+
+        Every supervisor process in the same project and zone shares one cached
+        listing (refreshed under a file lock), instead of a describe pair per
+        slot. A name absent from a successful listing is NOT_FOUND, as describe
+        would report. If listing fails, fall back to the exact describe pair.
+        Lifecycle decisions (create, delete, readiness) keep using describes.
+        """
+        import fcntl
+
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        key = re.sub(r"[^A-Za-z0-9._-]", "_", f"{self.config.tpu.project or 'default'}_{self.config.tpu.zone}")
+        path = cache_dir / f"{key}.json"
+        try:
+            with (cache_dir / f"{key}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    cached = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    cached = None
+                if not isinstance(cached, dict) or not 0 <= time.time() - cached.get("observed_at", 0) <= max_age:
+                    cached = {"observed_at": time.time(), **self._list_zone_states()}
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(cached))
+                    tmp.replace(path)
+            return cached["vm"].get(name, "NOT_FOUND"), cached["qr"].get(name, "NOT_FOUND")
+        except (CloudError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return self.resource_states(name)
+
     def node_is_gone(self, name: str) -> bool:
         vm = self._vm_state(name)
         if vm in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED", "NOT_FOUND"}:
@@ -584,6 +637,18 @@ mountpoint -q "$mount_path"
         log_dir: Path,
     ) -> TaskResult:
         selected = list(range(self.num_workers)) if task["run"]["workers"] == "all" else task["run"]["workers"]
+        checkpoint_source = snapshot_dir / "hf_checkpoint.json"
+        if (task.get("hf_checkpoint") or {}).get("mode") == "latest":
+            from jobman.hf_transfer import resolve_attempt_checkpoint
+            try:
+                reference = resolve_attempt_checkpoint(
+                    task["hf_checkpoint"], log_dir / "checkpoint-selection.json"
+                )
+                checkpoint_source = log_dir / "hf_checkpoint.json"
+                checkpoint_source.write_text(json.dumps(reference, sort_keys=True))
+            except Exception as exc:
+                return TaskResult("INFRA_ERROR", f"latest checkpoint resolution failed: {exc}", {})
+
         runtime_env = {
             **{key: str(value) for key, value in self.config.environment.items()},
             **{key: str(value) for key, value in task.get("environment", {}).items()},
@@ -611,12 +676,21 @@ mountpoint -q "$mount_path"
 git clone --no-checkout -- {shlex.quote(source['repo'])} {shlex.quote(workspace)}
 git -C {shlex.quote(workspace)} fetch --depth=1 origin -- {shlex.quote(source['ref'])}
 git -C {shlex.quote(workspace)} checkout --detach FETCH_HEAD"""
+        checkpoint_setup = ""
+        if task.get("hf_checkpoint"):
+            cache = f"/home/{self.config.remote.user}/.cache/jobman/checkpoints"
+            checkpoint_setup = (
+                f"JOBMAN_CHECKPOINT_DIR=$(python3 {shlex.quote(remote_root + '/hf_transfer.py')} "
+                f"{shlex.quote(remote_root + '/hf_checkpoint.json')} {shlex.quote(cache)})\n"
+                "export JOBMAN_CHECKPOINT_DIR"
+            )
         command_script = f"""
 set -euo pipefail
 mkdir -p {shlex.quote(remote_root)}
 {prepare_source}
 cd {shlex.quote(workspace)}
 {exports}
+{checkpoint_setup}
 bash {shlex.quote(remote_script)} {args}
 """
         local_script = snapshot_dir / "run.sh"
@@ -631,6 +705,14 @@ bash {shlex.quote(remote_script)} {args}
                 with log.open("a") as handle:
                     handle.write((scp.stderr or "") + "\n")
                 return WorkerResult(worker, scp.returncode, "TRANSPORT_OR_SETUP", str(log))
+            if task.get("hf_checkpoint"):
+                for filename in ("hf_transfer.py", "hf_checkpoint.json"):
+                    source_file = checkpoint_source if filename == "hf_checkpoint.json" else snapshot_dir / filename
+                    copied = self._run(self._scp_command(name, worker, source_file, remote_root + "/" + filename))
+                    if copied.returncode:
+                        with log.open("a") as handle:
+                            handle.write((copied.stderr or "") + "\n")
+                        return WorkerResult(worker, copied.returncode, "TRANSPORT_OR_SETUP", str(log))
             rc = self._run_ssh(name, worker, command_script, log)
             return WorkerResult(worker, rc, "OK" if rc == 0 else "NONZERO", str(log))
 

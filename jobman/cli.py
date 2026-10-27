@@ -1309,6 +1309,49 @@ def migrate(legacy_worker: Path, legacy_tasks: Path, output: Path, retry_for: st
     click.echo(json.dumps(report, indent=2, sort_keys=True))
 
 
+@cli.group("checkpoint")
+def checkpoint_group():
+    """Publish and stage public Hugging Face checkpoint manifests."""
+
+
+@checkpoint_group.command("upload")
+@click.argument("source_root", type=click.Path(exists=True, file_okay=False))
+@click.argument("manifest_file", type=click.Path(exists=True, dir_okay=False))
+def checkpoint_upload(source_root, manifest_file):
+    """Publish only manifest-approved public files; print a pinned JSON reference."""
+    from jobman.hf_transfer import publish_checkpoint
+    try:
+        reference = publish_checkpoint(source_root, json.loads(Path(manifest_file).read_text()))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(reference, indent=2, sort_keys=True))
+
+
+@checkpoint_group.command("resolve")
+@click.argument("selector_file", type=click.Path(exists=True, dir_okay=False))
+def checkpoint_resolve(selector_file):
+    """Resolve latest full-state checkpoint once; print the pinned reference."""
+    from jobman.hf_transfer import resolve_latest_checkpoint
+    try:
+        reference = resolve_latest_checkpoint(json.loads(Path(selector_file).read_text()))
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(reference, indent=2, sort_keys=True))
+
+
+@checkpoint_group.command("download")
+@click.argument("reference_file", type=click.Path(exists=True, dir_okay=False))
+@click.argument("destination", type=click.Path(file_okay=False))
+def checkpoint_download(reference_file, destination):
+    """Stage exact public artifacts and print the integrity-checked directory."""
+    from jobman.hf_transfer import download_checkpoint
+    try:
+        directory = download_checkpoint(json.loads(Path(reference_file).read_text()), destination)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(str(directory))
+
+
 @cli.command("_supervise", hidden=True)
 @click.argument("queue_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--adopt-existing", is_flag=True)

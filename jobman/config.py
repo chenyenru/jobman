@@ -17,6 +17,7 @@ class ConfigError(ValueError):
 _DURATION_RE = re.compile(r"^(?P<value>[0-9]+)(?P<unit>[smhd])$")
 _NAME_RE = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 _RUNTIME_ENV = {
+    "JOBMAN_CHECKPOINT_DIR",
     "JOB_ID",
     "ATTEMPT",
     "TPU_NAME",
@@ -199,6 +200,33 @@ class ControllerConfig(StrictModel):
         return value
 
 
+class HFCheckpoint(StrictModel):
+    """An explicitly published checkpoint, pinned to immutable public artifacts."""
+    repo_id: str
+    revision: str
+    manifest: str
+    manifest_sha256: str
+
+    @model_validator(mode="after")
+    def validate_reference(self):
+        from jobman.hf_transfer import validate_reference
+        validate_reference(self.model_dump())
+        return self
+
+
+class HFLatestCheckpoint(StrictModel):
+    """Resolve the latest completed full-state checkpoint for each attempt."""
+    mode: Literal["latest"]
+    repo_id: str
+    experiment_id: str
+
+    @model_validator(mode="after")
+    def validate_selector(self):
+        from jobman.hf_transfer import validate_latest_selector
+        validate_latest_selector(self.model_dump())
+        return self
+
+
 class TaskConfig(StrictModel):
     version: Literal[4]
     name: str = Field(pattern=_NAME_RE)
@@ -207,6 +235,7 @@ class TaskConfig(StrictModel):
     environment: dict[str, EnvironmentValue] = Field(default_factory=dict)
     run: RunConfig
     controller: ControllerConfig | None = None
+    hf_checkpoint: HFCheckpoint | HFLatestCheckpoint | None = None
 
     @field_validator("retry_for")
     @classmethod

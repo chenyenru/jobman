@@ -966,6 +966,25 @@ class Database:
             )
             return generation
 
+    def release_unused_discovery_registration(self, resource_id: str, expected_name: str) -> None:
+        """Remove only stopped, unused discovery bookkeeping; never touch cloud resources.
+
+        The caller must establish canonical replacement ownership and hold the
+        board assignment lock. Any workload history prevents removal.
+        """
+        with self.transaction() as c:
+            row = c.execute("SELECT r.*,q.status AS queue_status FROM resources r JOIN queues q ON q.name=r.queue_name WHERE r.id=?", (resource_id,)).fetchone()
+            if row is None or row['tpu_name'] != expected_name:
+                raise ValueError("Discovery identity changed")
+            if not row['queue_name'].startswith(('rebecca-discovered-', 'eval-existing-')) or row['queue_status'] != 'STOPPED':
+                raise ValueError("Not stopped discovery bookkeeping")
+            for table, column in [('external_runs', 'resource_id'), ('jobs', 'current_resource'), ('attempts', 'resource_id')]:
+                if c.execute(f"SELECT 1 FROM {table} WHERE {column}=? LIMIT 1", (resource_id,)).fetchone():
+                    raise ValueError("Workload history prevents discovery release")
+            if c.execute("SELECT 1 FROM capacity_requests WHERE resource_id=?", (resource_id,)).fetchone():
+                raise ValueError("Capacity request prevents discovery release")
+            c.execute("DELETE FROM resources WHERE id=?", (resource_id,))
+
     def resource(self, resource_id: str) -> sqlite3.Row:
         with self.connect() as connection:
             row = connection.execute("SELECT * FROM resources WHERE id=?", (resource_id,)).fetchone()

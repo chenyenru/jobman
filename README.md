@@ -16,6 +16,10 @@ Jobman v4 intentionally does not manage Conda, Docker, evaluation shards,
 billing reports, or application-level checkpointing. Put those policies in
 bootstrap and task scripts where they can be tested with the workload.
 
+Public model/checkpoint transport across regions is supported through
+[Hugging Face transfers](docs/v4/huggingface-transfers.md), with dynamic latest-checkpoint
+selection per training attempt and automatic worker staging for compatible queue pools.
+
 ## News
 
 - **2025-01-05**: v3 release with comprehensive queue mode for managing experiment queues across multiple TPUs.
