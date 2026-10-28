@@ -43,9 +43,8 @@ _ALLOWED_BOARD_COMMAND_PREFIXES = (
     # replaces a describe pair per registered resource during reconcile.
     ("gcloud", "compute", "tpus", "tpu-vm", "list"),
     ("gcloud", "compute", "tpus", "queued-resources", "list"),
-    # Cloud Storage Buckets.get is a Class B metadata read. Keep this exact:
-    # no bucket/object listing, copying, rewriting, composing, or writing.
-    ("gcloud", "storage", "buckets", "describe"),
+    # No Cloud Storage command is allowed: the controller host may sit outside
+    # Google Cloud, and bucket locality is enforced on the TPU during prepare.
 )
 
 
@@ -174,15 +173,6 @@ class BoardRegistry(BaseModel):
 class CloudObservation:
     vm_state: str
     queued_resource_state: str
-    observed_at: float
-    error: str | None = None
-
-
-@dataclass(frozen=True)
-class BucketObservation:
-    bucket: str
-    location_type: str
-    location: str
     observed_at: float
     error: str | None = None
 
@@ -352,55 +342,6 @@ class CloudProbe:
             )
             for name in names
         }
-
-
-class BucketProbe:
-    """Read exact bucket metadata. This is Class B and never lists objects."""
-
-    def __init__(self, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run):
-        self.runner = runner
-
-    def observe(
-        self,
-        *,
-        bucket: str,
-        project: str | None,
-        observed_at: float | None = None,
-    ) -> BucketObservation:
-        result = _run_board_command(
-            self.runner,
-            [
-                "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
-                "--format=json", *_project_args(project),
-            ],
-        )
-        now = observed_at or time.time()
-        if result.returncode:
-            return BucketObservation(
-                bucket=bucket,
-                location_type="UNKNOWN",
-                location="UNKNOWN",
-                observed_at=now,
-                error=_command_error(result) or "bucket metadata read failed",
-            )
-        try:
-            payload = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            return BucketObservation(
-                bucket=bucket,
-                location_type="UNKNOWN",
-                location="UNKNOWN",
-                observed_at=now,
-                error=f"invalid bucket metadata JSON: {exc}",
-            )
-        return BucketObservation(
-            bucket=bucket,
-            location_type=str(
-                payload.get("location_type", payload.get("locationType", "UNKNOWN"))
-            ).upper(),
-            location=str(payload.get("location", "UNKNOWN")).lower(),
-            observed_at=now,
-        )
 
 
 def _queue_config(row) -> dict:
@@ -1857,29 +1798,19 @@ def _reconcile_locked(
     return sorted(recorded, key=lambda item: item["resource_id"])
 
 
-def _bucket_local(observation: BucketObservation, region: str) -> tuple[bool, str]:
-    if observation.error:
-        return False, f"BUCKET_UNKNOWN:{observation.bucket}:{observation.error}"
-    if observation.location_type != "REGION":
-        return False, f"BUCKET_NOT_SINGLE_REGION:{observation.bucket}:{observation.location_type}"
-    if observation.location != region:
-        return False, (
-            f"BUCKET_REGION_MISMATCH:{observation.bucket}:"
-            f"{observation.location}!={region}"
-        )
-    return True, "LOCAL"
-
-
 def recommend_placements(
     database: Database,
     registry: BoardRegistry,
     experiment_id: str,
     *,
     cloud_probe: CloudProbe | None = None,
-    bucket_probe: BucketProbe | None = None,
     now: float | None = None,
 ) -> dict:
-    """Return verified candidates without submitting, leasing, or copying."""
+    """Return verified candidates without submitting, leasing, or copying.
+
+    Bucket locality is not probed here: the recommender makes no Cloud Storage
+    call. Each TPU checks its bucket's region during prepare and fails closed.
+    """
     now = now or time.time()
     experiment = registry.experiment(experiment_id)
     eligible_queue_names: set[str] = set()
@@ -1919,27 +1850,12 @@ def recommend_placements(
     for resource in snapshot["resources"]:
         resources_by_queue.setdefault(resource["queue"], []).append(resource)
 
-    bucket_probe = bucket_probe or BucketProbe()
-    bucket_cache: dict[tuple[str | None, str], BucketObservation] = {}
     candidates: list[dict] = []
     for queue_name in sorted(eligible_queue_names):
         queue = queue_configs[queue_name]
         required_buckets = [queue["bucket"]]
         required_buckets.extend(experiment.artifact_buckets.get(queue["region"], []))
         required_buckets = sorted({bucket for bucket in required_buckets if bucket})
-        locality_errors = []
-        for bucket in required_buckets:
-            key = (queue["project"], bucket)
-            if key not in bucket_cache:
-                bucket_cache[key] = bucket_probe.observe(
-                    bucket=bucket, project=queue["project"], observed_at=now
-                )
-            local, reason = _bucket_local(bucket_cache[key], queue["region"])
-            if not local:
-                locality_errors.append(reason)
-        if locality_errors:
-            rejections.append({"queue": queue_name, "reason": ";".join(locality_errors)})
-            continue
 
         queue_candidates = 0
         for resource in resources_by_queue.get(queue_name, []):
@@ -1990,7 +1906,7 @@ def recommend_placements(
         "rejections": rejections,
         "gcs_operations": {
             "class_a": 0,
-            "class_b_bucket_metadata_reads": len(bucket_cache),
+            "class_b_bucket_metadata_reads": 0,
         },
         "mutation_performed": False,
     }

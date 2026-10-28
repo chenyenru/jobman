@@ -15,8 +15,6 @@ from jobman.board import (
     AvailabilityProfile,
     BoardError,
     BoardRegistry,
-    BucketObservation,
-    BucketProbe,
     CloudObservation,
     CloudProbe,
     ExperimentConfig,
@@ -199,22 +197,6 @@ class FakeCloudProbe:
             queued_resource_state=self.queued_resource_state,
             observed_at=kwargs["observed_at"],
             error=self.error,
-        )
-
-
-class FakeBucketProbe:
-    def __init__(self, *, location: str, location_type: str = "REGION"):
-        self.location = location
-        self.location_type = location_type
-        self.calls = []
-
-    def observe(self, **kwargs) -> BucketObservation:
-        self.calls.append(kwargs)
-        return BucketObservation(
-            bucket=kwargs["bucket"],
-            location_type=self.location_type,
-            location=self.location,
-            observed_at=kwargs["observed_at"],
         )
 
 
@@ -493,6 +475,7 @@ def test_zero_class_a_policy_rejects_storage_lists_and_writes():
         ["gcloud", "storage", "ls", "gs://artifacts-us-east5"],
         ["gcloud", "storage", "cp", "x", "gs://artifacts-us-east5/x"],
         ["gcloud", "storage", "objects", "describe", "gs://bucket/object"],
+        ["gcloud", "storage", "buckets", "describe", "gs://artifacts-us-east5"],
     ]
 
     for command in forbidden:
@@ -504,49 +487,26 @@ def test_zero_class_a_policy_rejects_storage_lists_and_writes():
             raise AssertionError(f"policy allowed forbidden command: {command}")
 
 
-def test_bucket_probe_allows_only_class_b_bucket_metadata_read():
-    commands = []
-
-    def runner(command, **_kwargs):
-        commands.append(command)
-        return subprocess.CompletedProcess(
-            command,
-            0,
-            stdout=json.dumps({"locationType": "REGION", "location": "US-EAST5"}),
-            stderr="",
-        )
-
-    observation = BucketProbe(runner).observe(
-        bucket="artifacts-us-east5",
-        project="test-project",
-        observed_at=NOW,
-    )
-
-    assert observation.location == "us-east5"
-    assert commands == [[
-        "gcloud", "storage", "buckets", "describe", "gs://artifacts-us-east5",
-        "--format=json", "--project", "test-project",
-    ]]
-
-
-def test_recommendation_rejects_cross_region_bucket_without_class_a(tmp_path):
+def test_recommendation_makes_no_cloud_storage_call(tmp_path, monkeypatch):
     database = make_database(tmp_path)
+
+    def no_subprocess(command, **_kwargs):
+        raise AssertionError(f"recommendation ran a subprocess: {command}")
+
+    monkeypatch.setattr(subprocess, "run", no_subprocess)
     report = recommend_placements(
         database,
         registry(artifact_buckets={"us-east5": ["artifacts-us-east5"]}),
         "experiment",
         cloud_probe=FakeCloudProbe("NOT_FOUND", "NOT_FOUND"),
-        bucket_probe=FakeBucketProbe(location="europe-west4"),
         now=NOW,
     )
 
-    assert report["candidates"] == []
-    assert any(
-        "BUCKET_REGION_MISMATCH" in rejection["reason"]
-        for rejection in report["rejections"]
-    )
-    assert report["gcs_operations"]["class_a"] == 0
-    assert report["gcs_operations"]["class_b_bucket_metadata_reads"] == 1
+    # Bucket locality is enforced on the TPU during prepare, so the
+    # recommender neither probes nor rejects on it.
+    assert [item["availability"] for item in report["candidates"]] == ["VERIFIED_COLD"]
+    assert report["candidates"][0]["buckets"] == ["artifacts-us-east5"]
+    assert report["gcs_operations"] == {"class_a": 0, "class_b_bucket_metadata_reads": 0}
     assert report["mutation_performed"] is False
 
 
@@ -558,14 +518,13 @@ def test_recommendation_requires_worker_evidence_for_warm_capacity(tmp_path):
         registry(artifact_buckets={"us-east5": ["artifacts-us-east5"]}),
         "experiment",
         cloud_probe=FakeCloudProbe("READY", "ACTIVE"),
-        bucket_probe=FakeBucketProbe(location="us-east5"),
         now=NOW,
     )
 
     assert report["candidates"] == []
     assert report["gcs_operations"] == {
         "class_a": 0,
-        "class_b_bucket_metadata_reads": 1,
+        "class_b_bucket_metadata_reads": 0,
     }
 
 

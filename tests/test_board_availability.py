@@ -6,7 +6,7 @@ import pytest
 
 from jobman.board import BoardRegistry, build_snapshot, freshness, recommend_placements
 from jobman.external import ExternalRuns
-from tests.test_board import NOW, FakeBucketProbe, FakeCloudProbe, create_job, make_database, registry
+from tests.test_board import NOW, FakeCloudProbe, create_job, make_database, registry
 
 
 def worker_receipt(database, *, now=NOW, workers=8):
@@ -184,8 +184,7 @@ def test_positive_worker_evidence_allows_verified_warm_recommendation(tmp_path):
     ready(database)
     write_receipt(database)
     report = recommend_placements(database, registry(artifact_buckets={'us-east5': ['artifacts-us-east5']}),
-                                  'experiment', cloud_probe=FakeCloudProbe('READY', 'ACTIVE'),
-                                  bucket_probe=FakeBucketProbe(location='us-east5'), now=NOW)
+                                  'experiment', cloud_probe=FakeCloudProbe('READY', 'ACTIVE'), now=NOW)
     assert report['candidates'][0]['availability'] == 'VERIFIED_WARM'
     assert report['gcs_operations']['class_a'] == 0
 
