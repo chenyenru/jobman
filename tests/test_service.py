@@ -80,7 +80,6 @@ def test_relaunch_terminal_slot_advances_identity_and_requests_capacity(monkeypa
         def __init__(self):
             self.deleted = []
             self.requested = []
-        def validate_bucket_region(self): pass
         def resource_states(self, name):
             if name == resource["tpu_name"]:
                 return "PREEMPTED", "SUSPENDED"

@@ -529,7 +529,6 @@ class QueueSupervisor:
         )
         self.database.mark_queue(self.config.name, "STARTING", pid=os.getpid())
         try:
-            self.cloud.validate_bucket_region()
             if self.adopt_existing:
                 normal_resource_ids, adopted_resource_ids = self._adopt_startup_resources()
             else:

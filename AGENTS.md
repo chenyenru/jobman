@@ -12,6 +12,8 @@ The v4 runtime supports only Task, Queue, and Job.
 - Task YAML and scripts are snapshotted at submission. Queue configuration is
   identified by a content hash and cannot change under a running queue name.
 - Bucket validation is fail-closed: only an exact regional match is accepted.
+  It runs on each TPU worker during preparation (`bucket_region_check_script`);
+  the controller host makes no Cloud Storage calls.
 - Live TPU/queued-resource reconciliation and workload heartbeats must not use
   Cloud Storage. Keep them in the TPU API and Jobman's local durable state.
 - Jobman control paths must not discover work or state with bucket/prefix

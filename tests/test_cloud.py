@@ -12,6 +12,7 @@ from jobman.cloud import (
     CloudRuntime,
     PermanentCloudError,
     ProvisionCancelled,
+    bucket_region_check_script,
     stale_tpu_host_aliases,
     tpu_region,
 )
@@ -19,40 +20,80 @@ from jobman.config import load_queue
 from tests.test_config import write_queue
 
 
-class BucketRuntime(CloudRuntime):
-    def __init__(self, queue, metadata=None, returncode=0):
-        super().__init__(queue)
-        self.metadata = metadata
-        self.returncode = returncode
-
-    def _run(self, command, **kwargs):
-        return subprocess.CompletedProcess(
-            command, self.returncode,
-            stdout=json.dumps(self.metadata) if self.metadata is not None else "not-json",
-            stderr="permission denied" if self.returncode else "",
-        )
-
-
-def test_bucket_must_be_exact_regional_match(tmp_path):
-    queue = load_queue(write_queue(tmp_path))
-    BucketRuntime(queue, {"location": "US-CENTRAL1", "locationType": "region"}).validate_bucket_region()
-    with pytest.raises(PermanentCloudError, match="must be regional"):
-        BucketRuntime(queue, {"location": "US", "locationType": "multi-region"}).validate_bucket_region()
-    with pytest.raises(PermanentCloudError, match="but TPU zone"):
-        BucketRuntime(queue, {"location": "US-EAST1", "locationType": "region"}).validate_bucket_region()
-    with pytest.raises(PermanentCloudError, match="parse metadata"):
-        BucketRuntime(queue).validate_bucket_region()
-
-
-def test_bucket_accepts_gcloud_snake_case_location_type(tmp_path):
-    queue = load_queue(write_queue(tmp_path))
-    BucketRuntime(queue, {"location": "US-CENTRAL1", "location_type": "region"}).validate_bucket_region()
+def run_bucket_region_check(tmp_path, *, output="", returncode=0, project_args=()):
+    """Run the TPU-side region check against a fake gcloud on PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gcloud = bin_dir / "gcloud"
+    gcloud.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" > {tmp_path / "gcloud-args"}\n'
+        f"printf '%s\\n' {json.dumps(output)}\n"
+        f"exit {returncode}\n"
+    )
+    gcloud.chmod(0o755)
+    script = (
+        "set -euo pipefail\n"
+        + bucket_region_check_script("test_bucket", "us-central1-a", list(project_args))
+        + "check_bucket_region || exit 2\necho REGION_OK\n"
+    )
+    result = subprocess.run(
+        ["bash"], input=script, text=True, capture_output=True,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+    )
+    return result, (tmp_path / "gcloud-args").read_text()
 
 
-def test_bucket_metadata_permission_failure_is_fail_closed(tmp_path):
-    queue = load_queue(write_queue(tmp_path))
-    with pytest.raises(PermanentCloudError):
-        BucketRuntime(queue, returncode=1).validate_bucket_region()
+@pytest.mark.parametrize("output", ["US-CENTRAL1|region|", "US-CENTRAL1||region"])
+def test_tpu_bucket_check_accepts_exact_regional_match(tmp_path, output):
+    result, args = run_bucket_region_check(tmp_path, output=output)
+    assert result.returncode == 0
+    assert result.stdout.strip() == "REGION_OK"
+    assert "storage buckets describe gs://test_bucket" in args
+
+
+@pytest.mark.parametrize(
+    "output,reason",
+    [
+        ("US|multi-region|", "must be regional; locationType is multi-region"),
+        ("US-EAST1|region|", "is in us-east1, but TPU zone us-central1-a is in us-central1"),
+        ("||", "must be regional; locationType is missing"),
+    ],
+)
+def test_tpu_bucket_check_rejects_anything_but_exact_regional_match(tmp_path, output, reason):
+    result, _args = run_bucket_region_check(tmp_path, output=output)
+    assert result.returncode == 2
+    assert reason in result.stdout
+    assert "REGION_OK" not in result.stdout
+
+
+def test_tpu_bucket_check_lookup_failure_is_fail_closed(tmp_path):
+    result, _args = run_bucket_region_check(tmp_path, returncode=1)
+    assert result.returncode == 2
+    assert "could not read region metadata for gs://test_bucket" in result.stdout
+
+
+def test_tpu_bucket_check_passes_project(tmp_path):
+    _result, args = run_bucket_region_check(
+        tmp_path, output="US-CENTRAL1|region|", project_args=["--project", "vision-mix"]
+    )
+    assert "--project vision-mix" in args
+
+
+def test_controller_makes_no_cloud_storage_call_during_prepare(tmp_path):
+    queue = load_queue(write_queue(tmp_path, bootstrap=[]))
+    local_commands = []
+
+    class CaptureRuntime(CloudRuntime):
+        def _run_ssh(self, name, worker, script, log):
+            return 0
+
+        def _run(self, command, **kwargs):
+            local_commands.append(command)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    CaptureRuntime(queue).prepare("tpu", tmp_path / "logs")
+    assert not [command for command in local_commands if "storage" in command]
 
 
 def test_tpu_zone_region_supports_standard_and_ai_zones():
@@ -178,6 +219,9 @@ def test_mount_validation_script_is_valid_and_checks_exact_mount(tmp_path):
     runtime = CaptureRuntime(queue)
     runtime.prepare("tpu", tmp_path / "logs")
     mount_script = runtime.scripts[0]
+    assert "check_bucket_region || exit 2" in mount_script
+    assert mount_script.index("check_bucket_region || exit 2") < mount_script.index("check_source\n")
+    assert mount_script.index("check_bucket_region || exit 2") < mount_script.index("gcsfuse --implicit-dirs")
     assert "--mountpoint" in mount_script
     assert "packages.cloud.google.com/apt" in mount_script
     assert "DPkg::Lock::Timeout=3600" in mount_script

@@ -66,6 +66,39 @@ def tpu_region(zone: str) -> str:
     return match.group("region")
 
 
+def bucket_region_check_script(bucket: str, zone: str, project_args: list[str]) -> str:
+    """Shell that a TPU worker runs to require an exact regional bucket match.
+
+    The lookup runs on the TPU so the controller itself never calls Cloud
+    Storage. The function returns nonzero, after printing the reason, unless
+    the bucket is regional and in the TPU zone's region.
+    """
+    project = " ".join(shlex.quote(arg) for arg in project_args)
+    return f"""
+check_bucket_region() {{
+  local bucket={shlex.quote(bucket)} tpu_zone={shlex.quote(zone)} expected_region={shlex.quote(tpu_region(zone))}
+  local metadata location type_snake type_camel location_type
+  if ! metadata="$(gcloud storage buckets describe "gs://$bucket" {project} \\
+      --format='value[separator="|"](location,location_type,locationType)')"; then
+    echo "could not read region metadata for gs://$bucket"
+    return 1
+  fi
+  IFS='|' read -r location type_snake type_camel <<<"$metadata"
+  location="${{location,,}}"
+  location_type="${{type_snake:-$type_camel}}"
+  location_type="${{location_type,,}}"
+  if [ "$location_type" != region ]; then
+    echo "bucket gs://$bucket must be regional; locationType is ${{location_type:-missing}}"
+    return 1
+  fi
+  if [ "$location" != "$expected_region" ]; then
+    echo "bucket gs://$bucket is in ${{location:-an unknown location}}, but TPU zone $tpu_zone is in $expected_region"
+    return 1
+  fi
+}}
+"""
+
+
 class CloudRuntime:
     _SSH_STATE_POLL_SECONDS = 30
     _SSH_TERMINATE_GRACE_SECONDS = 5
@@ -100,33 +133,6 @@ class CloudRuntime:
             error_type = PermanentCloudError if any(marker in lowered for marker in self._PERMANENT_MARKERS) else CloudError
             raise error_type(f"command failed ({result.returncode}): {' '.join(command)}\n{detail}")
         return result
-
-    def validate_bucket_region(self) -> None:
-        bucket = self.config.storage.bucket
-        result = self._run(
-            [
-                "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
-                "--format=json",
-                *self._project_args(),
-            ],
-            check=True,
-        )
-        try:
-            metadata = json.loads(result.stdout)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise PermanentCloudError(f"could not parse metadata for gs://{bucket}") from exc
-        location = str(metadata.get("location", "")).lower()
-        location_type = str(metadata.get("location_type", metadata.get("locationType", ""))).lower()
-        expected = tpu_region(self.config.tpu.zone)
-        if location_type != "region":
-            raise PermanentCloudError(
-                f"bucket gs://{bucket} must be regional; locationType is {location_type or 'missing'}"
-            )
-        if location != expected:
-            raise PermanentCloudError(
-                f"bucket gs://{bucket} is in {location or 'an unknown location'}, but TPU zone "
-                f"{self.config.tpu.zone} is in {expected}"
-            )
 
     def _vm_state(self, name: str) -> str:
         result = self._run(
@@ -447,8 +453,13 @@ class CloudRuntime:
                 # deterministic even though the operations run concurrently.
                 return list(executor.map(operation, selected))
 
+        region_check = bucket_region_check_script(
+            bucket, self.config.tpu.zone, self._project_args()
+        )
         mount_script = f"""
 set -euo pipefail
+{region_check}
+check_bucket_region || exit 2
 bucket={shlex.quote(bucket)}
 mount_path={shlex.quote(mount)}
 check_source() {{
@@ -541,7 +552,7 @@ mountpoint -q "$mount_path"
                 if returncode == 255 or self.node_is_gone(name):
                     raise CloudError(detail)
                 raise PermanentCloudError(
-                    f"bucket mount validation failed on worker {worker}; see {log}"
+                    f"bucket region or mount validation failed on worker {worker}; see {log}"
                 )
 
         for remote, source in zip(self.config.remote.files, self.queue.remote_sources):

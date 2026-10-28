@@ -272,9 +272,6 @@ def test_startup_cleanup_error_does_not_prevent_healthy_slot_dispatch(monkeypatc
     visited = []
 
     class PendingCleanupCloud:
-        def validate_bucket_region(self):
-            pass
-
         def resource_states(self, name):
             return "NOT_FOUND", "FAILED"
 

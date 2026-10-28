@@ -132,14 +132,9 @@ def start_queue(
         raise RuntimeError(f"missing required command(s): {', '.join(missing)}")
     if queue_is_running(queue.config.name):
         return queue
-    from jobman.cloud import CloudRuntime
-
-    try:
-        CloudRuntime(load_queue(snapshot_path)).validate_bucket_region()
-    except Exception as exc:
-        database.mark_queue(queue.config.name, "ERROR", error=str(exc))
-        raise
-    command = [sys.executable, "-m", "jobman.cli", "_supervise", str(snapshot_path)]
+    # The bucket-region check runs on each TPU during preparation, so starting
+    # a queue makes no Cloud Storage call from the controller.
+    command =[sys.executable, "-m", "jobman.cli", "_supervise", str(snapshot_path)]
     if adopt_existing:
         command.append("--adopt-existing")
     result = subprocess.run(
@@ -239,7 +234,6 @@ def relaunch_terminal_slot(
         )
     from jobman.cloud import CloudRuntime
     runtime = CloudRuntime(load_queue(row["config_path"]))
-    runtime.validate_bucket_region()
     vm, queued = runtime.resource_states(resource["tpu_name"])
     terminal_vm = {"NOT_FOUND", "PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED"}
     if vm not in terminal_vm or queued not in {"FAILED", "SUSPENDED"}:
