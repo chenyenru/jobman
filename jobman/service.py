@@ -103,9 +103,19 @@ def start_queue(
     database: Database | None = None,
     foreground: bool = False,
     adopt_existing: bool = False,
+    reset_existing: bool = False,
 ) -> LoadedQueue:
     database = database or Database()
     queue = load_queue(queue_path)
+    if not adopt_existing and not reset_existing and not queue_is_running(queue.config.name):
+        # A normal start deletes every slot that isn't ABSENT (READY holds and handed-off replacements included).
+        live = [row["tpu_name"] for row in database.resources(queue.config.name) if row["status"] != "ABSENT"]
+        if live:
+            raise ValueError(
+                f"queue {queue.config.name!r} has {len(live)} existing TPU slot(s) ({', '.join(live[:5])}"
+                f"{', ...' if len(live) > 5 else ''}); a normal start would delete them. Use --adopt-existing to keep "
+                "and monitor them, or --reset-existing to delete them and start fresh"
+            )
     if adopt_existing:
         existing = database.queue(queue.config.name)
         if existing is None:

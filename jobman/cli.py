@@ -1225,10 +1225,17 @@ def queue() -> None:
     is_flag=True,
     help="Preserve and monitor existing TPU slots instead of resetting them.",
 )
-def queue_start(queue_path: Path, foreground: bool, adopt_existing: bool) -> None:
+@click.option(
+    "--reset-existing",
+    is_flag=True,
+    help="Delete the queue's existing TPU slots and start fresh (refused by default when any exist).",
+)
+def queue_start(queue_path: Path, foreground: bool, adopt_existing: bool, reset_existing: bool) -> None:
+    if adopt_existing and reset_existing:
+        raise click.ClickException("--adopt-existing and --reset-existing are mutually exclusive")
     try:
         loaded = start_queue(
-            queue_path, foreground=foreground, adopt_existing=adopt_existing
+            queue_path, foreground=foreground, adopt_existing=adopt_existing, reset_existing=reset_existing
         )
     except SystemExit:
         raise

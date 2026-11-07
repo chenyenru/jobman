@@ -548,13 +548,58 @@ def test_job_output_stays_on_tpu_and_only_tail_returns(tmp_path):
     assert result.stdout.rstrip().endswith("last-line")
 
 
+def test_dropped_ssh_channel_kills_the_job(tmp_path):
+    class Fast(CloudRuntime):
+        _KEEPALIVE_SECONDS = 1
+        _KILL_GRACE_SECONDS = 1
+
+    pid_file = tmp_path / "job.pid"
+    script = f"echo $$ > {pid_file}\nsleep 60"
+    wrapper = subprocess.Popen(["bash", "-c", Fast._output_on_tpu(script, str(tmp_path / "w" / "worker-0.log"))],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert wrapper.stdout.read(1) == b"."  # first keepalive byte
+    wrapper.stdout.close()  # the SSH channel goes away
+    assert wrapper.wait(timeout=15) == 255
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 5
+    while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not Path(f"/proc/{pid}").exists()
+
+
+def test_cloud_call_timeout_reports_failure_instead_of_hanging(tmp_path):
+    runtime = CloudRuntime(load_queue(write_queue(tmp_path)))
+    started = time.monotonic()
+    result = runtime._run([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+    assert result.returncode == 124 and time.monotonic() - started < 5
+
+
+def test_failed_listing_is_cached_and_watchdog_rate_limits_exact_checks(tmp_path, monkeypatch):
+    runtime = CloudRuntime(load_queue(write_queue(tmp_path)))
+    runtime.zone_listing_dir = tmp_path / "zone-listings"
+    listings, described = [], []
+
+    def failing_listing():
+        listings.append(1)
+        raise CloudError("429 quota")
+
+    monkeypatch.setattr(runtime, "_list_zone_states", failing_listing)
+    monkeypatch.setattr(runtime, "resource_states", lambda name: pytest.fail("watchdog must not fall back to describes"))
+    monkeypatch.setattr(runtime, "node_is_gone", lambda name: described.append(name) or False)
+    assert runtime.listed_resource_states("tpu", runtime.zone_listing_dir, fallback=False) == ("UNKNOWN", "UNKNOWN")
+    assert runtime._watchdog_node_gone("tpu") is False
+    assert runtime._watchdog_node_gone("tpu") is False
+    assert len(listings) == 1  # the failure is cached for the other callers
+    assert described == ["tpu"]  # one exact check, then none until _WATCHDOG_EXACT_SECONDS pass
+
+
 def test_ssh_watchdog_reads_shared_listing_and_confirms_with_describe(tmp_path, monkeypatch):
     runtime = CloudRuntime(load_queue(write_queue(tmp_path)))
     runtime.zone_listing_dir = tmp_path / "zone-listings"
     listed, described = [], []
     state = {"vm": "READY"}
 
-    def listing(name, cache_dir, *, max_age):
+    def listing(name, cache_dir, *, max_age, fallback=True):
         listed.append((name, cache_dir, max_age))
         return state["vm"], "ACTIVE"
 

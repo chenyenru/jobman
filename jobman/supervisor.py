@@ -469,7 +469,8 @@ class QueueSupervisor:
             try:
                 lister = getattr(self.cloud, "listed_resource_states", None)
                 vm, request = (
-                    lister(resource["tpu_name"], self.database.root / "zone-listings")
+                    lister(resource["tpu_name"], self.database.root / "zone-listings",
+                           max_age=self.cloud._ZONE_LISTING_MAX_AGE)
                     if lister else self.cloud.resource_states(resource["tpu_name"])
                 )
                 activity, reason = self._adopted_activity(resource_id)

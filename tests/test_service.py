@@ -36,6 +36,23 @@ def test_adopt_start_requires_registered_immutable_snapshot(monkeypatch, tmp_pat
     assert stopped.value.code == 0
 
 
+def test_normal_start_refuses_to_reset_live_slots(monkeypatch, tmp_path):
+    source = write_queue(tmp_path / "config")
+    queue = load_queue(source)
+    db = Database(tmp_path / "state")
+    register_queue(db, queue)
+    monkeypatch.setattr("jobman.supervisor.QueueSupervisor.run", lambda self: 0)
+    monkeypatch.setattr("jobman.service.queue_is_running", lambda name: False)
+
+    with pytest.raises(SystemExit):  # every slot ABSENT: nothing to lose
+        start_queue(source, database=db, foreground=True)
+    db.update_resource(db.resources(queue.config.name)[0]["id"], "READY")
+    with pytest.raises(ValueError, match="would delete them"):
+        start_queue(source, database=db, foreground=True)
+    with pytest.raises(SystemExit):
+        start_queue(source, database=db, foreground=True, reset_existing=True)
+
+
 def test_submitted_job_and_resource_names_have_user_prefix_once(tmp_path):
     queue_path = write_queue(tmp_path / "config", name="test-shared-queue")
     task_path = write_task(tmp_path / "task", name="download-model")

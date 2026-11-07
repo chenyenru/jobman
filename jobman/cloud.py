@@ -104,9 +104,16 @@ class CloudRuntime:
     _SSH_TERMINATE_GRACE_SECONDS = 5
     # A job's output stays in a log on the TPU; only this much of its tail crosses the network (egress is billed).
     _OUTPUT_TAIL_BYTES = 65536
+    # The wrapper writes one byte this often; when the SSH channel is gone the write fails and the job is killed, as a
+    # streamed print used to do. Without it a job whose SSH dropped keeps the TPU busy while its retry starts.
+    _KEEPALIVE_SECONDS = 30
+    _KILL_GRACE_SECONDS = 10
     # Set by the supervisor: the SSH watchdog then shares one cached zone listing instead of a describe per worker.
     zone_listing_dir: Path | None = None
     _ZONE_LISTING_MAX_AGE = 60
+    _LISTING_FAILURE_TTL = 30  # a failed listing is cached this long, so waiters don't each retry it
+    _WATCHDOG_EXACT_SECONDS = 300  # while listing fails, the watchdog's exact describes per TPU are at most this often
+    _CLOUD_CALL_TIMEOUT = 60
     _PERMANENT_MARKERS = (
         "permission_denied",
         "permission denied",
@@ -120,18 +127,25 @@ class CloudRuntime:
         self.queue = queue
         self.config = queue.config
         self.num_workers = infer_num_workers(self.config.tpu.accelerator)
+        self._watchdog_exact_at: dict[str, float] = {}
 
     def _project_args(self) -> list[str]:
         return ["--project", self.config.tpu.project] if self.config.tpu.project else []
 
-    def _run(self, command: list[str], *, check: bool = False, stdout=None, stderr=None) -> subprocess.CompletedProcess:
-        result = subprocess.run(
-            command,
-            text=True,
-            stdout=stdout if stdout is not None else subprocess.PIPE,
-            stderr=stderr if stderr is not None else subprocess.PIPE,
-            check=False,
-        )
+    def _run(self, command: list[str], *, check: bool = False, stdout=None, stderr=None,
+             timeout: float | None = None) -> subprocess.CompletedProcess:
+        try:
+            result = subprocess.run(
+                command,
+                text=True,
+                stdout=stdout if stdout is not None else subprocess.PIPE,
+                stderr=stderr if stderr is not None else subprocess.PIPE,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # A hung call must not hold callers (or a shared listing lock) indefinitely; report it as a failed call.
+            result = subprocess.CompletedProcess(command, 124, stdout="", stderr=f"timed out after {timeout} s")
         if check and result.returncode:
             detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
             lowered = detail.lower()
@@ -144,7 +158,8 @@ class CloudRuntime:
             [
                 "gcloud", "alpha", "compute", "tpus", "tpu-vm", "describe", name,
                 "--zone", self.config.tpu.zone, "--format=value(state)", *self._project_args(),
-            ]
+            ],
+            timeout=self._CLOUD_CALL_TIMEOUT,
         )
         if result.returncode:
             text = ((result.stderr or "") + (result.stdout or "")).lower()
@@ -160,7 +175,8 @@ class CloudRuntime:
             [
                 "gcloud", "compute", "tpus", "queued-resources", "describe", name,
                 "--zone", self.config.tpu.zone, "--format=value(state.state)", *self._project_args(),
-            ]
+            ],
+            timeout=self._CLOUD_CALL_TIMEOUT,
         )
         if result.returncode:
             text = ((result.stderr or "") + (result.stdout or "")).lower()
@@ -182,7 +198,7 @@ class CloudRuntime:
                 *command, "--zone", self.config.tpu.zone,
                 "--format=json(name,state)" if key == "vm" else "--format=json(name,state.state)",
                 *self._project_args(),
-            ])
+            ], timeout=self._CLOUD_CALL_TIMEOUT)
             if result.returncode:
                 raise CloudError(((result.stderr or "") + (result.stdout or "")).strip() or "zone list failed")
             states = {}
@@ -194,13 +210,16 @@ class CloudRuntime:
             listings[key] = states
         return listings
 
-    def listed_resource_states(self, name: str, cache_dir: Path, *, max_age: float = 20) -> tuple[str, str]:
+    def listed_resource_states(self, name: str, cache_dir: Path, *, max_age: float = 20,
+                               fallback: bool = True) -> tuple[str, str]:
         """Monitoring-only VM/queued-resource states from a shared zone listing.
 
         Every supervisor process in the same project and zone shares one cached
         listing (refreshed under a file lock), instead of a describe pair per
         slot. A name absent from a successful listing is NOT_FOUND, as describe
-        would report. If listing fails, fall back to the exact describe pair.
+        would report. A failed listing is cached for _LISTING_FAILURE_TTL so
+        waiters don't each retry it; then fall back to the exact describe pair,
+        or with fallback=False return UNKNOWN for both.
         Lifecycle decisions (create, delete, readiness) keep using describes.
         """
         import fcntl
@@ -215,14 +234,20 @@ class CloudRuntime:
                     cached = json.loads(path.read_text())
                 except (OSError, ValueError):
                     cached = None
-                if not isinstance(cached, dict) or not 0 <= time.time() - cached.get("observed_at", 0) <= max_age:
-                    cached = {"observed_at": time.time(), **self._list_zone_states()}
+                ttl = self._LISTING_FAILURE_TTL if isinstance(cached, dict) and cached.get("error") else max_age
+                if not isinstance(cached, dict) or not 0 <= time.time() - cached.get("observed_at", 0) <= ttl:
+                    try:
+                        cached = {"observed_at": time.time(), **self._list_zone_states()}
+                    except CloudError as exc:
+                        cached = {"observed_at": time.time(), "error": str(exc)[-500:]}
                     tmp = path.with_suffix(".tmp")
                     tmp.write_text(json.dumps(cached))
                     tmp.replace(path)
+            if cached.get("error"):
+                raise CloudError(cached["error"])
             return cached["vm"].get(name, "NOT_FOUND"), cached["qr"].get(name, "NOT_FOUND")
         except (CloudError, OSError, ValueError, KeyError, TypeError, AttributeError):
-            return self.resource_states(name)
+            return self.resource_states(name) if fallback else ("UNKNOWN", "UNKNOWN")
 
     def node_is_gone(self, name: str) -> bool:
         vm = self._vm_state(name)
@@ -409,21 +434,48 @@ class CloudRuntime:
                     return 255
 
     def _watchdog_node_gone(self, name: str) -> bool:
-        """node_is_gone for an open SSH session: the shared zone listing first, exact describes only to confirm."""
+        """node_is_gone for an open SSH session: the shared zone listing first, exact describes only to confirm.
+
+        While listing fails, exact describes run at most every _WATCHDOG_EXACT_SECONDS per TPU instead of every poll
+        from every worker (a throttled API would otherwise get several calls per session per poll).
+        """
         if self.zone_listing_dir is not None:
-            vm, _request = self.listed_resource_states(name, self.zone_listing_dir, max_age=self._ZONE_LISTING_MAX_AGE)
-            if vm not in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED", "NOT_FOUND"}:
+            vm, _request = self.listed_resource_states(name, self.zone_listing_dir, max_age=self._ZONE_LISTING_MAX_AGE,
+                                                       fallback=False)
+            if vm == "UNKNOWN":
+                if time.time() - self._watchdog_exact_at.get(name, 0) < self._WATCHDOG_EXACT_SECONDS:
+                    return False
+                self._watchdog_exact_at[name] = time.time()
+            elif vm not in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED", "NOT_FOUND"}:
                 return False
         return self.node_is_gone(name)
 
     @classmethod
     def _output_on_tpu(cls, script: str, remote_log: str) -> str:
-        """Run script with its output in remote_log on the TPU; send back only the last _OUTPUT_TAIL_BYTES."""
+        """Run script with its output in remote_log on the TPU; send back only the last _OUTPUT_TAIL_BYTES.
+
+        The job runs in its own process group. Every _KEEPALIVE_SECONDS one byte goes to the SSH channel; when that
+        write fails (the channel is gone) the group is killed and the wrapper exits 255, so a dropped SSH session
+        never leaves the job running on a TPU that jobman will reuse.
+        """
         log = shlex.quote(remote_log)
         return (f"mkdir -p {shlex.quote(str(Path(remote_log).parent))}\n"
-                f"bash -c {shlex.quote(script)} > {log} 2>&1\n"
-                "rc=$?\n"
-                f"echo \"[jobman] full output is on the TPU in {remote_log}; last {cls._OUTPUT_TAIL_BYTES} bytes:\"\n"
+                "trap '' PIPE\n"
+                f"setsid bash -c {shlex.quote(script)} > {log} 2>&1 < /dev/null &\n"
+                "job=$!\n"
+                "waited=0\n"
+                "while kill -0 \"$job\" 2>/dev/null; do\n"
+                "  sleep 1; waited=$((waited + 1))\n"
+                f"  if [ \"$waited\" -ge {cls._KEEPALIVE_SECONDS} ]; then\n"
+                "    waited=0\n"
+                "    if ! printf . 2>/dev/null; then\n"
+                f"      kill -TERM -- \"-$job\" 2>/dev/null; sleep {cls._KILL_GRACE_SECONDS}; kill -KILL -- \"-$job\" 2>/dev/null\n"
+                "      exit 255\n"
+                "    fi\n"
+                "  fi\n"
+                "done\n"
+                "wait \"$job\"; rc=$?\n"
+                f"echo; echo \"[jobman] full output is on the TPU in {remote_log}; last {cls._OUTPUT_TAIL_BYTES} bytes:\"\n"
                 f"tail -c {cls._OUTPUT_TAIL_BYTES} {log}\n"
                 "exit $rc\n")
 

@@ -59,4 +59,8 @@ def test_failed_listing_falls_back_to_exact_describe(tmp_path):
                   "describe": (0, "READY\n")}, calls)
     assert rt.listed_resource_states("a", tmp_path) == ("READY", "READY")
     assert any("describe" in c for c in calls)
-    assert not (tmp_path / "p_us-east5-b.json").exists()
+    # The failure is cached briefly: the next caller falls back without re-listing.
+    assert json.loads((tmp_path / "p_us-east5-b.json").read_text())["error"]
+    lists = sum("list" in c for c in calls)
+    assert rt.listed_resource_states("a", tmp_path) == ("READY", "READY")
+    assert sum("list" in c for c in calls) == lists
