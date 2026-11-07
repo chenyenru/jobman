@@ -102,6 +102,11 @@ check_bucket_region() {{
 class CloudRuntime:
     _SSH_STATE_POLL_SECONDS = 30
     _SSH_TERMINATE_GRACE_SECONDS = 5
+    # A job's output stays in a log on the TPU; only this much of its tail crosses the network (egress is billed).
+    _OUTPUT_TAIL_BYTES = 65536
+    # Set by the supervisor: the SSH watchdog then shares one cached zone listing instead of a describe per worker.
+    zone_listing_dir: Path | None = None
+    _ZONE_LISTING_MAX_AGE = 60
     _PERMANENT_MARKERS = (
         "permission_denied",
         "permission denied",
@@ -390,7 +395,7 @@ class CloudRuntime:
                 try:
                     return process.wait(timeout=self._SSH_STATE_POLL_SECONDS)
                 except subprocess.TimeoutExpired:
-                    if not self.node_is_gone(name):
+                    if not self._watchdog_node_gone(name):
                         continue
                     returncode = process.poll()
                     if returncode is not None:
@@ -402,6 +407,25 @@ class CloudRuntime:
                     output.flush()
                     self._terminate_process_group(process)
                     return 255
+
+    def _watchdog_node_gone(self, name: str) -> bool:
+        """node_is_gone for an open SSH session: the shared zone listing first, exact describes only to confirm."""
+        if self.zone_listing_dir is not None:
+            vm, _request = self.listed_resource_states(name, self.zone_listing_dir, max_age=self._ZONE_LISTING_MAX_AGE)
+            if vm not in {"PREEMPTED", "TERMINATED", "STOPPED", "SUSPENDED", "NOT_FOUND"}:
+                return False
+        return self.node_is_gone(name)
+
+    @classmethod
+    def _output_on_tpu(cls, script: str, remote_log: str) -> str:
+        """Run script with its output in remote_log on the TPU; send back only the last _OUTPUT_TAIL_BYTES."""
+        log = shlex.quote(remote_log)
+        return (f"mkdir -p {shlex.quote(str(Path(remote_log).parent))}\n"
+                f"bash -c {shlex.quote(script)} > {log} 2>&1\n"
+                "rc=$?\n"
+                f"echo \"[jobman] full output is on the TPU in {remote_log}; last {cls._OUTPUT_TAIL_BYTES} bytes:\"\n"
+                f"tail -c {cls._OUTPUT_TAIL_BYTES} {log}\n"
+                "exit $rc\n")
 
     def _run_ssh(self, name: str, worker: int, script: str, log: Path) -> int:
         returncode = self._run_ssh_once(name, worker, script, log)
@@ -724,7 +748,7 @@ bash {shlex.quote(remote_script)} {args}
                         with log.open("a") as handle:
                             handle.write((copied.stderr or "") + "\n")
                         return WorkerResult(worker, copied.returncode, "TRANSPORT_OR_SETUP", str(log))
-            rc = self._run_ssh(name, worker, command_script, log)
+            rc = self._run_ssh(name, worker, self._output_on_tpu(command_script, f"{remote_root}/worker-{worker}.log"), log)
             return WorkerResult(worker, rc, "OK" if rc == 0 else "NONZERO", str(log))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as executor:

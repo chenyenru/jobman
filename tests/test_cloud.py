@@ -1,4 +1,5 @@
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -486,7 +487,9 @@ class TaskRuntime(CloudRuntime):
         log.write_text("test\n")
         if "\nbash " not in script:
             return 0
-        self.scripts.append(script)
+        assert "worker-%d.log" % worker in script and "tail -c 65536" in script  # output stays on the TPU
+        tokens = shlex.split(script)
+        self.scripts.append(tokens[tokens.index("-c") + 1])  # the job script inside bash -c
         return self.returns[worker]
 
     def node_is_gone(self, name):
@@ -532,6 +535,35 @@ def test_remote_task_receives_authoritative_queue_name(tmp_path):
     )
 
     assert f"export JOBMAN_QUEUE_NAME={queue.config.name}" in runtime.scripts[0]
+
+
+def test_job_output_stays_on_tpu_and_only_tail_returns(tmp_path):
+    remote_log = tmp_path / "attempt-1" / "worker-0.log"
+    script = "python3 -c 'print(\"x\" * 200000)'\necho last-line\nexit 3"
+    result = subprocess.run(["bash", "-c", CloudRuntime._output_on_tpu(script, str(remote_log))],
+                            capture_output=True, text=True)
+    assert result.returncode == 3
+    assert remote_log.stat().st_size > 200000
+    assert len(result.stdout) < CloudRuntime._OUTPUT_TAIL_BYTES + 200
+    assert result.stdout.rstrip().endswith("last-line")
+
+
+def test_ssh_watchdog_reads_shared_listing_and_confirms_with_describe(tmp_path, monkeypatch):
+    runtime = CloudRuntime(load_queue(write_queue(tmp_path)))
+    runtime.zone_listing_dir = tmp_path / "zone-listings"
+    listed, described = [], []
+    state = {"vm": "READY"}
+
+    def listing(name, cache_dir, *, max_age):
+        listed.append((name, cache_dir, max_age))
+        return state["vm"], "ACTIVE"
+
+    monkeypatch.setattr(runtime, "listed_resource_states", listing)
+    monkeypatch.setattr(runtime, "node_is_gone", lambda name: described.append(name) or True)
+    assert runtime._watchdog_node_gone("tpu") is False and described == []
+    state["vm"] = "PREEMPTED"
+    assert runtime._watchdog_node_gone("tpu") is True and described == ["tpu"]
+    assert listed[0][1] == tmp_path / "zone-listings"
 
 
 @pytest.mark.parametrize("returncode,outcome", [(0, "SUCCEEDED"), (1, "TASK_FAILED"), (255, "INFRA_ERROR")])

@@ -36,6 +36,7 @@ class QueueSupervisor:
         self.config = queue.config
         self.database = database or Database()
         self.cloud = CloudRuntime(queue)
+        self.cloud.zone_listing_dir = self.database.root / "zone-listings"
         self.adopt_existing = adopt_existing
         self.stop_event = threading.Event()
         self.fatal_error: str | None = None
